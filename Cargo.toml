@@ -59,7 +59,7 @@ encoding_rs = "0.8"
 fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "unstable-split"] }
 flate2 = "1"
 futures-util = "0.3"
-getrandom = "0.3"
+getrandom = "0.4"
 glob = "0.3"
 # The two node:crypto KDFs. Both crates already reach this build without a
 # line here -- `pbkdf2` through `pkcs5`, `hkdf` through `elliptic-curve` --
