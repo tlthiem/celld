@@ -203,7 +203,7 @@ jobs:
           # unfolded so paragraphs and bullets render without awkward
           # line breaks.
           git log -1 --format=%b "$GITHUB_SHA" |
-            sed '/^[A-Za-z-]*-by:/d' |
+            sed '/^[A-Za-z-]*-[Bb][Yy]:/d' |
             awk '
               /^$/  { if (buf != "") print buf; buf = ""; print; next }
               /^- / { if (buf != "") print buf; buf = $0; next }
@@ -342,8 +342,8 @@ jobs:
           create-storage-record: false
 
       # Hosts pull the image without credentials, so a private package is a
-      # failed release. A new GHCR package can start private: set it to public
-      # in the package settings, then re-run this job. See docs/fork.md.
+      # failed release. If this step fails, set the package to public in its
+      # settings, then re-run this job. See docs/fork.md.
       - name: Verify anonymous manifest access
         if: github.event.repository.visibility == 'public'
         run: |

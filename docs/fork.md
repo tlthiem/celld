@@ -169,11 +169,20 @@ A second push to `candidate` with the same version replaces the draft. The
 workflow refuses to replace a published release, so a published version is
 final: fix a bad release with the next `N`.
 
-The first container phase can fail at its last step. A new GHCR package can
-start as private, and hosts pull the image without credentials. Open
+Hosts pull the image without credentials, so the package must be public. The
+first candidate run created the `celld` package on GHCR as a public package,
+and the last step of the container phase checks at each release that an
+anonymous client can read the image. If that step fails, open
 `https://github.com/users/tlthiem/packages/container/celld/settings`, set the
-visibility to public, and run the failed job again. The setting stays for
-every later release.
+visibility to public, and run the failed job again. To check by hand:
+
+```sh
+docker logout ghcr.io
+docker buildx imagetools inspect ghcr.io/tlthiem/celld:latest
+```
+
+The release notes are the body of the candidate commit message. The workflow
+drops the subject line and the trailers such as `Co-Authored-By:`.
 
 ### Runner images
 

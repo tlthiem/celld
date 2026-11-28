@@ -153,6 +153,7 @@ target=x86_64-unknown-linux-gnu  # or aarch64-unknown-linux-gnu, aarch64-apple-d
 curl -fsSL -o celld.gz \
   "https://github.com/tlthiem/celld/releases/latest/download/celld-$target.gz"
 gunzip celld.gz
+mkdir -p ~/.local/bin
 install -m 755 celld ~/.local/bin/celld
 ```
 
