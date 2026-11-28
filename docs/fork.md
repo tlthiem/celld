@@ -66,12 +66,12 @@ docker buildx build --platform linux/arm64 --build-arg CELLD_PROFILE=lab .
 
 ### Tests
 
-The public source contains no tests. Upstream keeps its unit tests, the
-workerd conformance corpus, the simulator, and the fleet lab in a private
-tree; the `celld_internal_tests` cfg marks the places where they attach.
-`cargo test` therefore compiles the test targets and runs zero tests.
-[testing.md](testing.md) describes the upstream process, which qualified
-v0.6.3 and no fork release.
+The public source contains no tests. The unit tests, the conformance
+corpus, and the simulator that [testing.md](testing.md) describes are not in
+this repository; the `celld_internal_tests` cfg marks the places where
+upstream attaches them from outside. `cargo test` therefore compiles the test
+targets and runs zero tests. The upstream process qualified v0.6.3 and no
+fork release.
 
 The fork checks a change with these steps:
 
@@ -104,7 +104,9 @@ the one outbound HTTPS request.
 
 A patch that touches the coordination protocol needs its own test in the
 fork. Add it as an ordinary `#[cfg(test)]` module, not behind
-`celld_internal_tests`.
+`celld_internal_tests`. The `celld-logic` and `celld-ltx` crates set
+`test = false` on their library target, so a unit test there runs only after
+that line is removed, or as an integration test under `tests/`.
 
 ### Dependencies
 
