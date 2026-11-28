@@ -347,9 +347,10 @@ pub(crate) struct Peer<'a> {
 /// Idle tunnels per (peer, kind). A sender goes back only after its response
 /// body reaches a clean end, so active replies do not consume the idle bound.
 /// A dropped or poisoned connection reports `is_closed` and is purged on scan.
-static TUNNELS: std::sync::OnceLock<
-    std::sync::Mutex<HashMap<String, Vec<(TunnelSender, Instant)>>>,
-> = std::sync::OnceLock::new();
+static TUNNELS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<IdleTunnel>>>> =
+    std::sync::OnceLock::new();
+/// An idle tunnel and the moment it went idle.
+type IdleTunnel = (TunnelSender, Instant);
 /// Completed idle tunnels count against this bound. Active calls own their
 /// senders outside the pool, so concurrency cannot evict a reusable tunnel.
 const TUNNEL_POOL_CAP: usize = 64;
@@ -561,22 +562,21 @@ async fn send_inner(
     };
     // An idle tunnel proves its path first, so a call never starts on a
     // tunnel nobody has heard from.
-    let mut pooled = None;
-    while let Some((sender, idle)) = checkout(&key) {
-        if idle < TUNNEL_PROBE_IDLE {
-            pooled = Some(sender);
-            break;
+    let pooled = match checkout(&key) {
+        Some((sender, idle)) if idle < TUNNEL_PROBE_IDLE => Some(sender),
+        Some((sender, idle)) => {
+            let proven = probe(sender, &watch, idle).await;
+            if proven.is_none() {
+                // The other idle tunnels to this peer took the same path.
+                // One silent probe is the evidence for all of them: asking
+                // each in turn would cost this call one probe deadline per
+                // tunnel.
+                discard_idle(&key);
+            }
+            proven
         }
-        if let Some(sender) = probe(sender, &watch, idle).await {
-            pooled = Some(sender);
-            break;
-        }
-        // The other idle tunnels to this peer took the same path. One
-        // silent probe is the evidence for all of them: asking each in
-        // turn would cost this call one probe deadline per tunnel.
-        discard_idle(&key);
-        break;
-    }
+        None => None,
+    };
     if let Some(sender) = pooled {
         match send_on_tunnel(&key, sender, build(body.take().unwrap())?, &watch, true).await {
             Ok(response) => {
