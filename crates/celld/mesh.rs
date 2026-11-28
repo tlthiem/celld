@@ -275,6 +275,19 @@ const PROOF_SUFFIX: &str = ".peer.celld.invalid";
 /// selects the registry entry that holds the real address and the pin.
 const DIAL_SUFFIX: &str = ".dial.celld.invalid";
 
+/// The label of a dial host that names the target node: `i` and the node ID
+/// in hex. The name travels as the TLS server name, so an ingress that shares
+/// one public port between several nodes (and with other TLS traffic) can
+/// route the connection without ending TLS. A node ID too long for one DNS
+/// label gets `h` and a hash; such a node needs a port of its own.
+pub fn node_label(node: &str) -> String {
+    if node.len() <= 31 {
+        format!("i{}", hex(node.as_bytes()))
+    } else {
+        format!("h{}", hex(&Sha256::digest(node.as_bytes())[..16]))
+    }
+}
+
 static FLEET_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 static DIAL_TLS: AtomicBool = AtomicBool::new(false);
 static STALE_ACCEPTS: AtomicU64 = AtomicU64::new(0);
@@ -559,7 +572,11 @@ pub fn observe_lease(
     // The name changes with the pin, so a connection pool keyed by host
     // never reuses a connection across a certificate change.
     let digest = Sha256::digest(format!("{node}\n{peer_addr}\n{pin}").as_bytes());
-    let dial_host = format!("n{}{DIAL_SUFFIX}", hex(&digest[..16]));
+    let dial_host = format!(
+        "n{}.{}{DIAL_SUFFIX}",
+        hex(&digest[..16]),
+        node_label(node)
+    );
     let route = Arc::new(PeerRoute {
         node: node.to_string(),
         host,
@@ -905,6 +922,14 @@ mod tests {
             .unwrap()
             .dial_host
             .clone()
+    }
+
+    #[test]
+    fn the_dial_host_names_the_node_in_one_dns_label() {
+        assert_eq!(node_label("node-a"), "i6e6f64652d61");
+        assert_eq!(node_label(&"n".repeat(31)).len(), 63);
+        let long = node_label(&"n".repeat(32));
+        assert!(long.starts_with('h') && long.len() == 33);
     }
 
     #[test]

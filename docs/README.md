@@ -610,6 +610,21 @@ first held it. Such a cell moves when its owner releases it, on a pressure
 eviction or when the last node of its region shuts down. Until then a
 request that enters at the returned site is forwarded.
 
+### Share one public port
+
+A dialer sends the TLS server name `n<hash>.i<node ID in hex>.dial.celld.invalid`
+on a peer connection. A TLS-passthrough ingress can route on the
+`i<node ID in hex>` label, so every node of a site can advertise the same
+address, even the site's HTTPS port:
+
+```sh
+CELLD_PEER_LISTEN=0.0.0.0:8443
+CELLD_PEER_ADVERTISE=203.0.113.7:443   # the ingress passes *.i6e6f64652d61.dial.celld.invalid to node-a:8443
+```
+
+The ingress must not end TLS: the dialer pins the node's own key. A node ID
+longer than 31 bytes gets an `h<hash>` label instead and needs its own port.
+
 ## Feed an autoscaler
 
 celld does not scale itself. An external system starts and stops the

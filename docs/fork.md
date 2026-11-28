@@ -219,6 +219,21 @@ is not affected.
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
 
+### 0.6.3-fc.3
+
+#### One public port for a whole site
+
+A dialer names the node it wants in the TLS server name of a peer connection:
+`n<hash>.i<node ID in hex>.dial.celld.invalid` (0.6.3-fc.2 sent only the
+hash). The name carries no trust; the certificate checks are unchanged. It lets
+an ingress that owns one public port, 443 included, pass each peer connection
+to the right node without ending TLS, so several nodes behind one address can
+all advertise that address and port (`CELLD_PEER_ADVERTISE=203.0.113.7:443`),
+and a site needs no open port besides its HTTPS port. A node ID longer than 31
+bytes does not fit one DNS label; it gets `h<hash>` and needs a port of its
+own. Rolling from 0.6.3-fc.2: nothing to do, the name is read by ingresses
+only.
+
 ### 0.6.3-fc.2
 
 Based on 0.6.3-fc.1.
