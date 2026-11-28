@@ -177,6 +177,50 @@ else
   echo "skip wsecho: needs Node.js 22 or later"
 fi
 
+# One request awaits a promise that another request of its isolate created
+# (0.6.3-fc.5). The creator answers as soon as the promise settles; the
+# operation that the waiter starts next must still reach the waiter. One
+# isolate, so that both requests share the module.
+export CELLD_MAX_STATELESS_ISOLATES=1 CELLD_HANDLER_IDLE_MS=2000
+start shared
+# waiter QUERY: the answer of a waiter, asked again while the creator's
+# request has not reached the Worker yet (409).
+waiter() {
+  local got=""
+  for _ in $(seq 1 40); do
+    got=$(curl -s -m 10 -w ' %{http_code}' "$base/waiter?$1" || echo "no answer in 10 s")
+    [ "${got##* }" = "409" ] || break
+    sleep 0.05
+  done
+  echo "$got"
+}
+for kind in rpc fetch timer; do
+  curl -fsS -o /dev/null "$base/reset"
+  curl -s -o /dev/null "$base/creator?hold=1000" &
+  creator=$!
+  expect "waiter, then $kind" "waiter done $kind 200" "$(waiter "kind=$kind&ms=300")"
+  wait "$creator"
+done
+# The creator is cancelled before the promise settles: its client hangs up.
+# Nothing answers a waiter then. It fails at CELLD_HANDLER_IDLE_MS with the
+# reason, the wait is logged while it lasts, and the next request finds a
+# new isolate with a new module.
+curl -fsS -o /dev/null "$base/reset"
+curl -s -m 1 -o /dev/null "$base/creator?hold=8000" || true
+got=$(waiter "kind=none")
+expect "waiter of a cancelled creator" "500" "${got##* }"
+case $got in
+*CELLD_HANDLER_IDLE_MS*) ;;
+*) fail "the 500 does not name the reason: $got" ;;
+esac
+grep -q 'event="handler_wait_slow"' "$work/shared.log" ||
+  fail "no handler_wait_slow line while the request waited"
+expect "the next request, on a new isolate" "creator done" \
+  "$(curl -s -m 10 "$base/creator?hold=50")"
+stop
+unset CELLD_MAX_STATELESS_ISOLATES CELLD_HANDLER_IDLE_MS
+echo "ok shared"
+
 # State from the previous release must survive an upgrade and a rollback.
 # Each step is a new process, so each one restores the cells from the local
 # object store that the other version wrote.

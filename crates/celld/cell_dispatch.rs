@@ -57,7 +57,7 @@ pub async fn dispatch_gate(app: AppHandle, req: crate::js::GateReq) {
     // branch does not leak the just-acquired request.
     let _activity = app.activity(routed.request, req.scope.clone());
     let result = if routed.route == Route::Local {
-        app.gate_output(routed.request, req.ticket).await
+        app.gate_output(routed.request, &req.scope, req.ticket).await
     } else {
         // The owning isolate should route the cell locally; if it moved off the
         // node mid-call, fail closed rather than acknowledge an unproven write.

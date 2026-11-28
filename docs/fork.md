@@ -79,7 +79,8 @@ The fork checks a change with these steps:
   on Linux x86-64 and Linux ARM64.
 - `scripts/smoke.sh` starts `celld dev` on example projects and checks their
   responses: a Worker, a rebuild after an edit, a Durable Object across a
-  restart, KV, D1, R2, a hibernating WebSocket, and a self-test Worker
+  restart, KV, D1, R2, a hibernating WebSocket, a promise that requests of
+  one isolate share (`scripts/smoke/shared`), and a self-test Worker
   (`scripts/smoke/selftest`) that checks Web Crypto against fixed vectors,
   compression, HTMLRewriter, URLPattern, and outbound HTTP and TLS.
 - A release candidate runs the smoke test against each release binary and
@@ -104,8 +105,8 @@ VERSITYGW=path/to/versitygw CELLD_UPSTREAM=path/to/celld-0.6.3 \
 internal address that nothing listens on. It checks routing over TLS, the
 peer port against clients without the fleet secret, the certificate checks,
 balancing and drain by region, WebSockets across a handoff, reads across the
-loss of their owner, the durability spread, the loss of a region, and a peer
-tunnel whose path died. `upgrade` rolls three nodes under load from upstream v0.6.3 to
+loss of their owner, a restart of every node within seconds under load, the
+durability spread, the loss of a region, and a peer tunnel whose path died. `upgrade` rolls three nodes under load from upstream v0.6.3 to
 0.6.3-fc.1 to the current build, then enables the peer listeners node by
 node. The header of the script lists the settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
@@ -219,6 +220,181 @@ is not affected.
 
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
+
+### 0.6.3-fc.5
+
+Based on 0.6.3-fc.4. No lease timing, takeover rule, bucket format or peer
+protocol version changes, so a fleet rolls from fc.4 node by node.
+
+#### A request that awaited another request's promise was never answered
+
+**What was seen.** A fleet of four nodes in two datacenters restarted node
+by node within six seconds, under load. Of 69,026 requests none failed, but
+two got no answer before their client gave up after 20 seconds. Each had
+waited for its node to restart and was then handed to the new process. The
+new process logged one line, when the client hung up:
+`http_connection_failures cause="incomplete_message" surface="public"`.
+None of the waits that 0.6.3-fc.4 names was involved, and a second request
+of the same kind was answered at once.
+
+**What happened.** The requests of one Worker isolate interleave: while one
+awaits, another runs. The application kept a lazy initialization in a module
+variable, as many do:
+
+```js
+let ready = null;
+function ensureSchema(env) {
+  ready ??= env.DB.prepare("CREATE TABLE IF NOT EXISTS ...").run();
+  return ready;
+}
+```
+
+The first request of a new isolate creates the promise. Every request that
+arrives before it settles awaits the same promise. When it settles, V8 runs
+the continuations of all of them in one microtask checkpoint, inside the
+turn of the request that created it. celld gave every operation that a
+turn started to the request that owned the turn. So the next D1 query, RPC,
+`fetch` or timer of a waiting request belonged to the creator, and celld
+cancelled it when the creator answered. The waiting request then had no
+operation outstanding and nothing could wake it. Its driver looked in every
+10 ms until `CELLD_HANDLER_BUDGET_S`, 300 seconds, and logged nothing.
+
+A new process after a restart is where this shows: the proxy in front of
+the node holds requests while the node restarts and sends them together,
+onto one new isolate. It is not specific to a fleet or to a restart. One
+node of upstream v0.6.3 does it with two requests
+(`scripts/smoke/shared`), and so does 0.6.3-fc.1. 0.6.3-fc.4 did not make
+it worse. Upstream had already solved the same problem for Durable Object
+events, which carry a token in V8's continuation data that names their
+`IoContext`; `adopt()` hands an operation to the event whose continuation
+started it. A Worker fetch, an entrypoint RPC and a queue batch carried no
+token.
+
+**The patch.**
+
+- A Worker fetch, an entrypoint RPC and a queue batch carry the token
+  (`IoContext::tracked_with_options`, `begin`, `begin_entrypoint_rpc`,
+  `begin_queue`, `turn_begin` in `crates/celld/js.rs`). An operation that
+  the continuation of a request starts inside another request's turn goes
+  to its own request, and `waitUntil`, the subrequest count and the tail
+  log of such a continuation go to its own request too.
+- The promise still depends on the request that created it. When that
+  request is cancelled (its client hung up) or ends before the promise
+  settles, nothing answers a request that awaits it, nor any later request
+  that awaits the same module variable. Such a request is now named and
+  bounded: `handler_wait_slow` after one second, with the method, the path
+  and the isolate; after `CELLD_HANDLER_IDLE_MS` (default: the operation
+  deadline) it fails with a 500 that names the variable, logs
+  `handler_wait_expired`, and the isolate takes no new request, so the next
+  request evaluates the module again. Cloudflare ends a request in this
+  state as hung at once; celld cannot, because another request can still
+  settle the promise.
+- An application should keep the settled value in the module variable, not
+  the pending promise.
+
+**Not changed.** A Durable Object event that waits for another event of its
+object: that is by design, and `CELLD_HANDLER_BUDGET_S` bounds it. The
+handler budget itself.
+
+**Verify.** One node, one isolate. A request creates the shared promise and
+answers 300 ms later. A second request awaits the promise and then starts
+one more operation of 500 ms.
+
+| the second request, then | 0.6.3-fc.4 | this release |
+| --- | --- | --- |
+| nothing | answered | answered |
+| a timer, an RPC, a Durable Object fetch, a D1 query, a KV get | no answer | answered |
+
+v0.6.3 and 0.6.3-fc.1 give no answer either, for the timer and for the RPC,
+the two cases tried there.
+
+The first request's client hangs up before the promise settles; later
+requests await the promise (`CELLD_HANDLER_IDLE_MS=3000`):
+
+| | 0.6.3-fc.4 | this release |
+| --- | --- | --- |
+| each later request that awaits the promise | no answer | the first fails after 3.0 s with the reason |
+| the request after that | no answer | answered by a new isolate |
+
+Four nodes in two regions, TLS between the regions with 12 ms each way,
+`CELLD_TTL_MS=4000`, `CELLD_RECOVER_OWN_LEASE=1`. A Worker shaped like the
+application (the schema promise, a D1 read, an RPC to a Durable Object with
+four WebSocket editors and an alarm that writes D1), twelve request loops
+that wait while their node refuses connections, and a restart of all four
+nodes in sequence, the next one when the previous one is healthy:
+
+| restart of all four nodes | 0.6.3-fc.4 | this release |
+| --- | --- | --- |
+| restarts of the whole fleet | 12 | 25 |
+| requests | 118,910 | 174,406 |
+| attempts that a node accepted and had not answered after 5 s | 13 | 0 |
+| WebSocket upgrades not answered after 15 s | 12 | 0 |
+| slowest answer of a node | no answer in 20 s | 1.5 s |
+| longest WebSocket reconnect gap | 20.4 s | 2.2 s |
+
+A second run of 25 restarts with 25 ms of bucket latency, a random pause of
+up to 0.8 s between the nodes and a rotating order: 218,565 requests, none
+failed, slowest answer 2.3 s. With a Worker that shares no promise,
+0.6.3-fc.4 did not stall in 80 restarts of the fleet: the application
+pattern is the trigger.
+
+`scripts/smoke.sh` (`shared`) runs the single-node cases in CI.
+`scripts/fleet-test.sh mesh` (`restart`) restarts the four nodes three
+times under 24 request loops against a Worker with a lazy promise and
+requires that no request waits 5 seconds for a node that accepted it:
+0.6.3-fc.4 fails it with 16 such requests, this release answers 73,000 to
+74,000 requests in each of five runs, the slowest in 0.7 to 0.9 s.
+
+#### Waits that logged nothing
+
+A request that a node accepted can no longer wait in silence. Each of these
+logs one warning while the request still waits, and counts in `/state`
+under `waits`:
+
+| event | counter | the wait |
+| --- | --- | --- |
+| `handler_wait_slow`, `handler_wait_expired` | `handler_idle_over_1s`, `handler_idle_expired` | A Worker request with no operation of its own outstanding, see above |
+| `output_gate_slow`, `output_gate_ended` | `gate_over_1s` | An answer held more than a second for the durability proof of a write on its cell. The core already ends this wait at the operation deadline |
+| `remote_owner_wait_slow` | `owner_wait_over_1s` | A forwarded call that spent more than a second between attempts: the owner record still names a peer that refused the call, or placement candidates refuse the cell. `remote_route_retry` logged the first refusal only |
+| `peer_answer_slow` with `phase="body"` | `owner_answer_over_1s` | The body of an RPC answer whose head arrived |
+| `public_request_slow`, `public_request_ended` | `public_over_deadline` | A public request without a response head after `CELLD_OPERATION_DEADLINE_MS`, with its method and path, whatever holds it. A handler that takes this long by design logs it too |
+
+The retry of a placement candidate that refuses a cell had no bound; it
+ends at the operation deadline now, as every other retry of a forwarded
+call does.
+
+#### Known, not changed
+
+In the restart runs above, a few requests failed with `D1_ERROR: remote RPC
+transport failed` (13 of 174,406 on this release; 26 of 288,068 on
+0.6.3-fc.4 with a Worker that shares no promise). Each was the first D1
+write of a new process (`CREATE TABLE IF NOT EXISTS`), forwarded to the
+owner of the database in the 60 ms in which that owner, told to stop at
+this moment, handed its cells off and exited. The new process had no tunnel
+to the owner yet. The tunnel was established while the owner finished, the
+call was written into it, and the owner exited without an answer. The
+caller cannot know whether the write ran, so it is not sent again and the
+application gets the error. A read is sent again and succeeds. A stopping
+node serves its tunnels until it exits, and it does not wait for a call
+that is on its way into one. A patch would keep the tunnel service for a
+moment after the handoff and answer each call as not routed.
+
+Until then, the supervisor of a rolling restart avoids it: with a pause of
+0.5 s between the moment a node reports healthy and the stop of the next
+node, no request failed in 15 restarts of the fleet (123,851 requests),
+against 13 in 25 restarts without the pause.
+
+#### New settings and fields
+
+| variable | default | effect |
+| --- | --- | --- |
+| `CELLD_HANDLER_IDLE_MS` | `CELLD_OPERATION_DEADLINE_MS` (15000) | How long a Worker request may wait with no operation of its own outstanding. Then it fails, and its isolate is replaced. `0`: only `CELLD_HANDLER_BUDGET_S` ends the wait |
+
+`/state` `waits` gains `handler_idle_over_1s`, `handler_idle_expired`,
+`gate_over_1s`, `owner_wait_over_1s` and `public_over_deadline`. New log
+events: `handler_wait_slow`, `handler_wait_expired`, `output_gate_slow`,
+`output_gate_ended`, `remote_owner_wait_slow`, `public_request_slow`,
+`public_request_ended`.
 
 ### 0.6.3-fc.4
 

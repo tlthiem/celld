@@ -4,11 +4,12 @@
 // Every node publishes an internal address nothing listens on, so a request
 // that crosses nodes can only have used the TLS peer listeners.
 import crypto from "node:crypto";
+import http from "node:http";
 import path from "node:path";
 import tls from "node:tls";
 import {
   base, call, celld, check, defineNode, editor, freezeS3, healthy, internal, nodeLog, nodes, note, now, ownerOf, peerHeaders,
-  peerPort, plainExchange, relay, root, s3get, s3list, s3put, section, signal, sleep, startNode, startS3, state, tlsRequest,
+  peerPort, plainExchange, pub, relay, root, s3get, s3list, s3put, section, signal, sleep, startNode, startS3, state, tlsRequest,
   until, waitExit, waitHealthy,
 } from "./lib.mjs";
 
@@ -64,6 +65,7 @@ export async function run() {
   if (wanted("drain")) await drain();
   if (wanted("sockets")) await socketsAcrossAHandoff();
   if (wanted("reads")) await readsAcrossAnOwnerLoss();
+  if (wanted("restart")) await restartAll();
   if (wanted("spread")) await spreadWaits();
   if (wanted("loss")) await regionLoss();
   if (wanted("tunnel")) await deadTunnel();
@@ -430,6 +432,105 @@ async function readsAcrossAnOwnerLoss() {
   );
   const written = await call(other, "/d1/put?id=after-loss", 30_000);
   check("the database takes a write afterwards", written.status === 200, `${written.status} ${written.text.slice(0, 80)}`);
+}
+
+// ── Every node restarts within seconds (0.6.3-fc.5) ────────────────────────
+
+const agents = new Map();
+/**
+ * One GET on a keep-alive connection, as a proxy in front of the node sends
+ * it. `timeout` when the node accepted the request and did not answer;
+ * status 0 without it when there was no connection or it was lost.
+ */
+function attempt(node, pathAndQuery, timeoutMs) {
+  if (!agents.has(node)) agents.set(node, new http.Agent({ keepAlive: true, maxSockets: 64 }));
+  return new Promise((resolve) => {
+    const started = now();
+    const request = http.request(`${pub(node)}${pathAndQuery}`, { agent: agents.get(node) }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("end", () => resolve({ status: response.statusCode, drain: response.headers["x-celld-drain"] ?? null, text: Buffer.concat(chunks).toString(), ms: now() - started }));
+      response.on("error", (error) => resolve({ status: 0, text: String(error.code ?? error.message), ms: now() - started }));
+    });
+    request.setTimeout(timeoutMs, () => request.destroy(Object.assign(new Error("timeout"), { code: "TIMEOUT" })));
+    request.on("error", (error) => resolve({ status: 0, timeout: error.code === "TIMEOUT", text: String(error.code ?? error.message), ms: now() - started }));
+    request.end();
+  });
+}
+
+async function restartAll() {
+  section("every node restarts within seconds, under load");
+  // What a supervisor with a proxy in front of each node does: `POST
+  // /shutdown`, a new process at once, the next node when this one is
+  // healthy. A request waits while its node refuses connections, and it is
+  // sent again when a stopping node answers 503 with x-celld-drain. So each
+  // new process gets its first requests in one burst, on one new isolate:
+  // one of them creates the Worker's lazy promise and the others await it.
+  const name = fresh("restart");
+  await call(a1, "/d1/put?id=restart");
+  const seeded = await put(a1, name, "first");
+  check("a cell and the D1 table exist", seeded.status === 200, `${seeded.status} ${seeded.text.slice(0, 80)}`);
+  const offsets = new Map(all.map((node) => [node, nodeLog(node).length]));
+  const slowAfter = 5000;
+  const stats = { requests: 0, failed: [], unanswered: [], slowest: 0, slowestTotal: 0 };
+  let loading = true;
+  const loop = async (node, pathAndQuery) => {
+    while (loading) {
+      const started = now();
+      let last;
+      for (;;) {
+        last = await attempt(node, pathAndQuery, 20_000);
+        stats.slowest = Math.max(stats.slowest, last.ms);
+        if (last.ms >= slowAfter) stats.unanswered.push({ node: node.name, path: pathAndQuery, ms: last.ms, status: last.status, timeout: Boolean(last.timeout) });
+        // Sent again only when it provably did not run or only reads: no
+        // connection, a lost connection (every request here is a read), or
+        // the drain answer of a stopping node.
+        const again = (last.status === 0 && !last.timeout) || (last.status === 503 && last.drain);
+        if (!again || !loading || now() - started > 60_000) break;
+        await sleep(25);
+      }
+      stats.requests++;
+      stats.slowestTotal = Math.max(stats.slowestTotal, now() - started);
+      if (last.status !== 200 && loading) stats.failed.push({ node: node.name, path: pathAndQuery, status: last.status, text: last.text.slice(0, 100) });
+      await sleep(5);
+    }
+  };
+  const loops = [];
+  for (const node of all) {
+    for (let index = 0; index < 3; index++) loops.push(loop(node, "/lazy"), loop(node, `/lazy/${name}`));
+  }
+  await sleep(2000);
+  const rounds = 3;
+  const started = now();
+  const perRound = [];
+  for (let round = 0; round < rounds; round++) {
+    const roundStarted = now();
+    for (const node of [a1, b1, b2, a2]) {
+      const response = await fetch(`${internal(node)}/shutdown`, { method: "POST", signal: AbortSignal.timeout(5000) }).catch((error) => error);
+      if (!(response instanceof Response) || !response.ok) throw new Error(`POST /shutdown on ${node.name}: ${response.status ?? response}`);
+      const exit = await waitExit(node, 60);
+      if (exit.code !== 0) throw new Error(`${node.name} exited with ${JSON.stringify(exit)}`);
+      startNode(node);
+      await waitHealthy(node);
+    }
+    perRound.push(now() - roundStarted);
+    await sleep(3000);
+  }
+  // A request that a node accepted and does not answer runs into its 20 s
+  // timeout: wait for it rather than cut it off.
+  await sleep(1000);
+  loading = false;
+  await Promise.all(loops);
+  check(`the four nodes restarted ${rounds} times in sequence`, true, `${perRound.map((ms) => `${(ms / 1000).toFixed(1)} s`).join(", ")}; ${stats.requests} requests in ${((now() - started) / 1000).toFixed(0)} s`);
+  check(
+    "no request waited 5 seconds for the answer of a node that had accepted it",
+    stats.unanswered.length === 0,
+    `slowest answer ${stats.slowest} ms, slowest request with its waits for a restarting node ${stats.slowestTotal} ms; ${stats.unanswered.length} over 5 s ${JSON.stringify(stats.unanswered.slice(0, 3))}`,
+  );
+  const waited = all.filter((node) => nodeLog(node).slice(offsets.get(node)).includes('event="handler_wait_slow"'));
+  check("no request waited on a promise of another request for a second (handler_wait_slow)", waited.length === 0, waited.map((node) => node.name).join(", "));
+  check("every request was answered 200", stats.failed.length === 0, `${stats.failed.length} failed ${JSON.stringify(stats.failed.slice(0, 3))}`);
+  for (const node of all) await waitHealthy(node);
 }
 
 // ── An acknowledgement needs a copy outside the region, or the bucket ─────

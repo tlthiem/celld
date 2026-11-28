@@ -60,10 +60,38 @@ async function db(env) {
   return env.DB;
 }
 
+// A lazy initialization kept in a module variable: the first request of an
+// isolate creates the promise, and every request that arrives before it
+// settles awaits the same one. Its query only reads, so the test can call a
+// failed request a failure of the node.
+let ready = null;
+function ensureReady(env) {
+  ready ??= env.DB.prepare("SELECT 1 AS one")
+    .first()
+    .then(
+      () => undefined,
+      (error) => {
+        ready = null;
+        throw error;
+      },
+    );
+  return ready;
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const parts = url.pathname.split("/").filter(Boolean);
+    if (parts[0] === "lazy") {
+      // /lazy answers as soon as the shared promise settles. /lazy/<name>
+      // then reads D1 and the cell: the operations of a request that only
+      // waited for the promise.
+      await ensureReady(env);
+      if (!parts[1]) return Response.json({ ok: true });
+      const row = await env.DB.prepare("SELECT count(*) AS n FROM item").first();
+      const cell = await env.PROBE.get(env.PROBE.idFromName(parts[1])).fetch("http://cell/");
+      return Response.json({ rows: row.n, ids: (await cell.json()).ids.length });
+    }
     if (parts[0] === "cell" && parts[1]) {
       return env.PROBE.get(env.PROBE.idFromName(parts[1])).fetch(request);
     }

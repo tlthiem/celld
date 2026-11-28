@@ -1668,8 +1668,13 @@ impl AppHandle {
     /// whose position was sampled before `request` pinned the cell supplies
     /// the epoch it sampled at, and the core refuses it when the cell has
     /// since moved to another epoch.
-    pub async fn gate_output(&self, request: u64, ticket: GateTicket) -> Result<(), RequestError> {
-        match self.gate_output_path(request, ticket).await {
+    pub async fn gate_output(
+        &self,
+        request: u64,
+        cell: &str,
+        ticket: GateTicket,
+    ) -> Result<(), RequestError> {
+        match self.gate_output_path(request, cell, ticket).await {
             OutputGateOutcome::Returned(result) => result,
             OutputGateOutcome::SubmissionFailure | OutputGateOutcome::ReplyChannelClosed => {
                 Err(RequestError::NodeFenced)
@@ -1677,9 +1682,15 @@ impl AppHandle {
         }
     }
 
-    async fn gate_output_path(&self, request: u64, ticket: GateTicket) -> OutputGateOutcome {
+    async fn gate_output_path(
+        &self,
+        request: u64,
+        cell: &str,
+        ticket: GateTicket,
+    ) -> OutputGateOutcome {
         let started_mono_ms = crate::asyncrt::mono_ms();
-        let (reply, receive) = oneshot::channel();
+        let (position, observed) = (ticket.position, ticket.observed);
+        let (reply, mut receive) = oneshot::channel();
         if self
             .tx
             .send(Message::Output {
@@ -1691,7 +1702,38 @@ impl AppHandle {
         {
             return OutputGateOutcome::SubmissionFailure;
         }
-        let outcome = match receive.await {
+        // Fork: an answer held for more than a second waits for the
+        // durability proof of a write on its cell. Say so once, while it
+        // still waits. The core ends the wait at the operation deadline.
+        let released = match crate::asyncrt::timeout(crate::waits::SLOW, &mut receive).await {
+            Ok(released) => released,
+            Err(_) => {
+                crate::waits::count(&crate::waits::GATE_SLOW);
+                tracing::warn!(
+                    event = "output_gate_slow",
+                    %cell,
+                    request,
+                    position,
+                    observed,
+                    "an answer has waited more than a second at the output gate for a durability proof"
+                );
+                let released = receive.await;
+                tracing::warn!(
+                    event = "output_gate_ended",
+                    %cell,
+                    request,
+                    waited_ms = crate::asyncrt::mono_ms().saturating_sub(started_mono_ms),
+                    outcome = match &released {
+                        Ok(Ok(())) => "released",
+                        Ok(Err(_)) => "refused",
+                        Err(_) => "core stopped",
+                    },
+                    "the held answer left the output gate"
+                );
+                released
+            }
+        };
+        let outcome = match released {
             Ok(result) => OutputGateOutcome::Returned(result),
             Err(_) => OutputGateOutcome::ReplyChannelClosed,
         };
@@ -1714,7 +1756,7 @@ impl AppHandle {
         request: u64,
         ticket: GateTicket,
     ) -> OutputGateReceiptForTest {
-        match self.gate_output_path(request, ticket).await {
+        match self.gate_output_path(request, "", ticket).await {
             OutputGateOutcome::SubmissionFailure => {
                 OutputGateReceiptForTest::SubmissionFailure { request }
             }
@@ -1728,7 +1770,7 @@ impl AppHandle {
     }
 
     pub async fn gate_write(&self, request: u64, position: u64) -> Result<(), RequestError> {
-        self.gate_output(request, GateTicket::response(Some(position), None))
+        self.gate_output(request, "", GateTicket::response(Some(position), None))
             .await
     }
 

@@ -3718,6 +3718,19 @@ impl InFlight {
         self.context.seal_wait_until();
     }
 
+    /// Fork: a Worker request waited `waited` with no operation of its own
+    /// outstanding. Only another request of the isolate could settle the
+    /// promise it awaits, and none did.
+    pub fn idle_out(&mut self, waited: Duration) {
+        self.fail(anyhow!(
+            "handler waited {} ms on a promise that none of its own operations can settle \
+             (CELLD_HANDLER_IDLE_MS)",
+            waited.as_millis()
+        ));
+        self.background = None;
+        self.context.seal_wait_until();
+    }
+
     /// Whether a nested `WorkerEntrypoint` call is still pending. When no
     /// native operation can resume JavaScript, the call itself must reject;
     /// failing the enclosing event would prevent its caller from catching the
@@ -4216,7 +4229,9 @@ impl Worker {
                 // A handler that returned an already-resolved promise is
                 // finished before it ever suspends, and must not wait for an
                 // op it will never start.
+                let previous_io_context = install_io_context(tc, &entry.context);
                 let ops = finish_turn(tc, &mut entry);
+                restore_io_context(tc, previous_io_context);
                 (Some(*entry), ops)
             }
             Begun::Threw(failure) => {
@@ -4565,7 +4580,15 @@ fn begin<'s>(
     // option also applies to RPC and cell events, but those events have no
     // report to consume retained logs, so enabling capture for them only
     // holds records until their IoContext retires.
-    let context = IoContext::with_options(
+    // Fork: tracked, as a cell event is. Requests of one isolate interleave,
+    // and one request can await a promise that another one created (a lazy
+    // initialization kept in a module variable is the usual case). The
+    // creator's turn then runs the waiter's continuation, and an operation
+    // that continuation starts must go to the waiter's driver. Without the
+    // token the creator's turn adopted it and cancelled it when the creator
+    // answered, and the waiter was never answered.
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
         effective_resource_limits(runtime_state.resource_limits, invocation_limits),
         tail_reporting,
     );
@@ -4573,6 +4596,7 @@ fn begin<'s>(
         context.own_body_stream(stream_id);
     }
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let target = match entrypoint {
         Some(entrypoint) => FetchTarget::Entrypoint(entrypoint),
@@ -4597,6 +4621,7 @@ fn begin<'s>(
         },
         Ok(Started::Threw) => {
             let cpu_error = context.finish_cpu_turn().err();
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             return Begun::Threw(Box::new(BegunFailure {
                 answer: Answer::Fetch(reply),
@@ -4630,6 +4655,7 @@ fn begin<'s>(
                 failure: None,
                 tail_report,
             };
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -4642,6 +4668,7 @@ fn begin<'s>(
                 report.record_failure(format!("{error:#}"));
                 report.finish(&context);
             }
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -4663,11 +4690,14 @@ fn begin_entrypoint_rpc(
     invocation_limits: Option<ResourceLimits>,
     reply: tokio::sync::oneshot::Sender<Result<Vec<u8>>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(effective_resource_limits(
-        actor_runtime_state(tc).resource_limits,
-        invocation_limits,
-    ));
+    let runtime_state = actor_runtime_state(tc);
+    let context = IoContext::tracked_with_options(
+        &runtime_state,
+        effective_resource_limits(runtime_state.resource_limits, invocation_limits),
+        false,
+    );
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let f = internal_function(tc, "__dispatchEntrypointRpc")?;
@@ -4704,7 +4734,7 @@ fn begin_entrypoint_rpc(
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -4724,6 +4754,7 @@ fn begin_entrypoint_rpc(
                 failure: None,
                 tail_report: None,
             };
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -4733,6 +4764,7 @@ fn begin_entrypoint_rpc(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -4922,8 +4954,11 @@ fn begin_queue(
     batch: QueueBatch,
     reply: tokio::sync::oneshot::Sender<Result<QueueDispatchResult>>,
 ) -> Begun {
-    let context = IoContext::with_resource_limits(actor_runtime_state(tc).resource_limits);
+    let runtime_state = actor_runtime_state(tc);
+    let context =
+        IoContext::tracked_with_options(&runtime_state, runtime_state.resource_limits, false);
     let guard = CurrentGuard::enter(context.clone());
+    let previous_io_context = install_io_context(tc, &context);
     context.begin_cpu_turn();
     let started = (|| {
         let dispatch = internal_function(tc, "__dispatchEntrypointQueue")?;
@@ -4943,7 +4978,7 @@ fn begin_queue(
         Ok(promise) => {
             tc.perform_microtask_checkpoint();
             let entry = InFlight {
-                runtime_state: actor_runtime_state(tc),
+                runtime_state,
                 promise: v8::Global::new(tc, promise),
                 context,
                 scope: None,
@@ -4963,6 +4998,7 @@ fn begin_queue(
                 failure: None,
                 tail_report: None,
             };
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             Begun::Running(Box::new(entry))
         }
@@ -4972,6 +5008,7 @@ fn begin_queue(
             let error = take_execution_termination(tc)
                 .or(cpu_error)
                 .unwrap_or(error);
+            restore_io_context(tc, previous_io_context);
             drop(guard);
             let _ = reply.send(Err(error));
             Begun::Nothing
@@ -11225,6 +11262,19 @@ impl IoContext {
     }
 
     fn tracked(runtime_state: &Arc<ActorRuntimeState>) -> Arc<Self> {
+        Self::tracked_with_options(runtime_state, runtime_state.resource_limits, false)
+    }
+
+    /// Fork: a tracked context with the limits and the tail capture of one
+    /// invocation. A stateless event (a Worker fetch, an entrypoint RPC, a
+    /// queue batch) needs the token as a cell event does: requests share an
+    /// isolate, and a continuation of one runs inside the microtask
+    /// checkpoint of another whenever both await one promise.
+    fn tracked_with_options(
+        runtime_state: &Arc<ActorRuntimeState>,
+        limits: Option<ResourceLimits>,
+        tail_reporting: bool,
+    ) -> Arc<Self> {
         let id = allocate_io_context_id();
         let context = Arc::new(Self {
             continuation: Some((id, Arc::downgrade(runtime_state))),
@@ -11243,21 +11293,17 @@ impl IoContext {
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
             pending_events: Mutex::new(HashSet::new()),
-            subrequest_limit: runtime_state
-                .resource_limits
-                .and_then(|limits| limits.sub_requests),
+            subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
             redirect_client: OnceLock::new(),
-            cpu_limit_nanos: runtime_state
-                .resource_limits
+            cpu_limit_nanos: limits
                 .and_then(|limits| limits.cpu_ms)
                 .map(|milliseconds| u64::from(milliseconds).saturating_mul(1_000_000)),
             cpu_used_nanos: AtomicU64::new(0),
             cpu_turn: Mutex::new(None),
-            // Tracked contexts drive cell and RPC events. Dynamic Worker tail
-            // reports currently belong only to fetch jobs, whose untracked
+            // Dynamic Worker tail reports belong only to fetch jobs, whose
             // context is constructed from the report sender in `begin`.
-            tail_reporting: false,
+            tail_reporting,
             tail_logs: Mutex::new(TailLogCapture::default()),
         });
         runtime_state

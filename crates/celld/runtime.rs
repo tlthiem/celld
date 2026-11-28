@@ -2255,6 +2255,7 @@ async fn drive_worker(
     on_finish: impl FnOnce(&js::InFlight),
 ) {
     let mut ops = Ops::new();
+    let mut idle = HandlerIdle::new(&job);
 
     let (begun, started) = slot.turn(|worker| worker.turn_begin(job, trace)).await;
     // Nothing is in flight; the reply already carries the error.
@@ -2271,7 +2272,8 @@ async fn drive_worker(
     after_turn(&entry);
 
     while !entry.finished() {
-        let started = match wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await {
+        let woke = wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await;
+        let started = match idle.observe(woke, slot, &entry) {
             Wake::Op(op, result) => {
                 slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
                     .await
@@ -2306,7 +2308,10 @@ async fn drive_worker(
                 Vec::new()
             }
             Wake::Idle => {
-                entry.stuck();
+                match idle.expired() {
+                    Some(waited) => entry.idle_out(waited),
+                    None => entry.stuck(),
+                }
                 Vec::new()
             }
             Wake::PendingEventIdle => {
@@ -2329,6 +2334,100 @@ async fn drive_worker(
     // does on every exit path; their resolvers have to go with them.
     entry.finish_tail_report();
     entry.abandon();
+}
+
+/// Fork: a Worker request that has nothing of its own outstanding.
+///
+/// Such a request waits for a promise that only another request of its
+/// isolate can settle: one request created it (a lazy initialization kept in
+/// a module variable, an in-flight map), and this one awaits it. The driver
+/// can only look in every [`CANCELLATION_TICK`] until the handler budget
+/// ends, 300 seconds by default, and it logged nothing in that time. If the
+/// creator was cancelled, or ended without settling the promise, nothing
+/// ever answers the waiter, and the same holds for every later request that
+/// awaits the same module variable.
+///
+/// So the wait is named after [`crate::waits::SLOW`], and it ends after
+/// `CELLD_HANDLER_IDLE_MS`: the request fails, and the isolate takes no new
+/// request, because the state its module holds will not answer the next one
+/// either. A fresh isolate evaluates the module again.
+///
+/// A cell event is not watched here. It has its own driver, and an event of
+/// a Durable Object can wait for another event of the same object by design.
+struct HandlerIdle {
+    /// `GET /path` of a fetch, without the query, or the kind of the job.
+    what: String,
+    since: Option<Instant>,
+    reported: bool,
+    expired: Option<Duration>,
+}
+
+impl HandlerIdle {
+    fn new(job: &crate::WorkerJob) -> Self {
+        let what = match job {
+            crate::WorkerJob::Fetch { method, url, .. } => {
+                let path = url.split_once("://").map_or(url.as_str(), |(_, rest)| {
+                    rest.find('/').map_or("/", |start| &rest[start..])
+                });
+                let path = path.split(['?', '#']).next().unwrap_or("/");
+                format!("{method} {path}")
+            }
+            crate::WorkerJob::Rpc { entrypoint, .. } => format!("rpc {entrypoint}"),
+            crate::WorkerJob::Queue { .. } => "queue".to_string(),
+        };
+        Self {
+            what,
+            since: None,
+            reported: false,
+            expired: None,
+        }
+    }
+
+    /// See what woke the driver. A poll with the reply still owed continues
+    /// the idle wait; anything else ends it.
+    fn observe(&mut self, woke: Wake, slot: &crate::pool::Slot, entry: &js::InFlight) -> Wake {
+        if !matches!(woke, Wake::Poll) || entry.has_refed_ops() {
+            self.since = None;
+            return woke;
+        }
+        let waited = self.since.get_or_insert_with(Instant::now).elapsed();
+        if !self.reported && waited >= crate::waits::SLOW {
+            self.reported = true;
+            crate::waits::count(&crate::waits::HANDLER_IDLE_SLOW);
+            tracing::warn!(
+                event = "handler_wait_slow",
+                request = %self.what,
+                request_id = entry.request_id().map(js::request_id_string),
+                isolate = slot.id,
+                waited_ms = waited.as_millis() as u64,
+                "a Worker request has waited more than a second with no operation of its own: \
+                 it awaits a promise that another request of the isolate must settle"
+            );
+        }
+        match crate::env_vars::handler_idle() {
+            Some(limit) if waited >= limit => {
+                crate::waits::count(&crate::waits::HANDLER_IDLE_EXPIRED);
+                let replaced = slot.condemn("a request waited on a promise nothing settles");
+                tracing::warn!(
+                    event = "handler_wait_expired",
+                    request = %self.what,
+                    request_id = entry.request_id().map(js::request_id_string),
+                    isolate = slot.id,
+                    waited_ms = waited.as_millis() as u64,
+                    isolate_replaced = replaced,
+                    "a Worker request failed: nothing settled the promise it awaited"
+                );
+                self.expired = Some(waited);
+                Wake::Idle
+            }
+            _ => woke,
+        }
+    }
+
+    /// How long the request idled, if that is why it ends.
+    fn expired(&self) -> Option<Duration> {
+        self.expired
+    }
 }
 
 /// What next moves a suspended request.
