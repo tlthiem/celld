@@ -1,0 +1,80 @@
+name: CI
+
+# The fast loop for every change: build, test, and lint with the `lab`
+# profile on both Linux architectures that a release ships. The fat-LTO
+# release build and the container image belong to release.yml.
+on:
+  push:
+    branches:
+      - main
+      - "fc/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep in step with release.yml and the Dockerfile.
+  RUST_VERSION: 1.100.0
+  ESBUILD_VERSION: 0.28.2
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Build, test, clippy (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+
+      # The ltx fault-injection oracle diffs databases with the sqlite3 CLI.
+      - name: Install the sqlite3 CLI
+        run: |
+          set -euo pipefail
+          if ! command -v sqlite3 >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends sqlite3
+          fi
+
+      # Dependencies only; the action turns incremental compilation off, so
+      # the cache stays small. Branches read the cache that main wrote.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lab-${{ matrix.target }}
+          cache-on-failure: true
+
+      - name: Build
+        run: cargo build --profile lab --locked -p celld
+
+      # The public source has no unit tests, so this compiles the test
+      # targets. The smoke test below is the behavioral check.
+      - name: Test
+        run: cargo test --profile lab --locked
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          npm install --no-save --prefix "$RUNNER_TEMP/esbuild" "esbuild@$ESBUILD_VERSION"
+          CELLD_ESBUILD="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" \
+            scripts/smoke.sh target/lab/celld
+
+      - name: Clippy
+        run: cargo clippy --profile lab --all-targets --locked -- -D warnings

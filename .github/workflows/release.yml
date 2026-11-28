@@ -28,8 +28,11 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUST_VERSION: 1.98.1
-  IMAGE: ghcr.io/denoland/celld
+  RUST_VERSION: 1.100.0
+  ESBUILD_VERSION: 0.28.2
+  # The owner of the repository that runs the workflow owns the image, so a
+  # fork publishes to its own namespace. GHCR needs a lowercase name.
+  IMAGE: ghcr.io/${{ github.repository_owner }}/celld
 
 jobs:
   build-celld:
@@ -39,16 +42,18 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Ubuntu 22.04 keeps the glibc floor of the Linux binaries at 2.35.
+          # GitHub removes these runners on 2027-04-17; see docs/fork.md.
           - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-14
+          - runner: macos-15
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
       - name: Build
         run: |
@@ -59,6 +64,14 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
           target/release/celld --version | grep -F "$version"
 
+      # The shipped binary must serve the example projects on this target.
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          npm install --no-save --prefix "$RUNNER_TEMP/esbuild" "esbuild@$ESBUILD_VERSION"
+          CELLD_ESBUILD="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" \
+            scripts/smoke.sh target/release/celld
+
       - name: Package
         run: |
           set -euo pipefail
@@ -68,26 +81,28 @@ jobs:
           gzip -9 -n -c target/release/celld \
             > "out/celld-${{ matrix.target }}.gz"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: celld-${{ matrix.target }}
           path: out/celld-${{ matrix.target }}.gz
           if-no-files-found: error
 
   # The Dockerfile must build and its test stage pass before anything can
-  # be published; nothing is pushed at candidate time.
+  # be published. No image is pushed at candidate time, only the build cache:
+  # the release build of the same commit then reuses the tested layers, and
+  # the package exists, so its visibility can be set before the first release.
   container-check:
     name: Container smoke build
     if: github.event_name != 'release'
-    runs-on: ubuntu-22.04
-    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     permissions:
       contents: read
-      packages: read
+      packages: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
         env:
@@ -105,6 +120,7 @@ jobs:
             --build-arg "CELLD_COMMIT=$GITHUB_SHA" \
             --build-arg "CELLD_VERSION=$version" \
             --cache-from "type=registry,ref=$IMAGE:buildcache-amd64" \
+            --cache-to "type=registry,ref=$IMAGE:buildcache-amd64,mode=max" \
             .
 
   draft-release:
@@ -112,16 +128,16 @@ jobs:
     if: github.event_name != 'release'
     needs:
       - build-celld
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: assets
           merge-multiple: true
@@ -146,7 +162,7 @@ jobs:
       # skip this step and retain the release asset digests.
       - name: Attest build provenance
         if: github.event.repository.visibility == 'public'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: assets/*.gz
 
@@ -196,19 +212,19 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             platform: linux/amd64
             suffix: amd64
-          - runner: ubuntu-22.04-arm
+          - runner: ubuntu-24.04-arm
             platform: linux/arm64
             suffix: arm64
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     permissions:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name }}
 
@@ -222,7 +238,7 @@ jobs:
 
       # Registry cache export (--cache-to type=registry) needs the
       # docker-container driver; the default docker driver cannot export.
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
         env:
@@ -260,7 +276,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.release.tag_name }}
 
@@ -301,15 +317,17 @@ jobs:
       # Attestations require a public repository.
       - name: Attest image provenance
         if: github.event.repository.visibility == 'public'
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
-          subject-name: ghcr.io/denoland/celld
+          subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.digest.outputs.digest }}
           push-to-registry: true
+          # Storage records exist only for organization-owned repositories.
+          create-storage-record: false
 
-      # Meaningful only once the package is public; while the repository is
-      # internal an anonymous pull can only 401, and a red-by-design run
-      # teaches people to ignore red. Enforced automatically at launch.
+      # Hosts pull the image without credentials, so a private package is a
+      # failed release. A new GHCR package can start private: set it to public
+      # in the package settings, then re-run this job. See docs/fork.md.
       - name: Verify anonymous manifest access
         if: github.event.repository.visibility == 'public'
         run: |
