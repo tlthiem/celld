@@ -1052,7 +1052,7 @@ static NEXT_IO_CONTEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn allocate_io_context_id() -> u64 {
     NEXT_IO_CONTEXT_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .unwrap_or_else(|_| panic!("the process exhausted its IoContext ids"))

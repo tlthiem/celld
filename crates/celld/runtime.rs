@@ -536,7 +536,7 @@ impl CellRequestAdmission {
     fn acquire(self: &Arc<Self>) -> Option<CellRequestPermit> {
         let admitted = self
             .in_flight
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (held < self.limit).then_some(held + 1)
             })
             .is_ok();

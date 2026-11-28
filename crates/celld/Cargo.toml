@@ -2,7 +2,7 @@
 name = "celld"
 version = "0.6.3-fc.1"
 edition = "2021"
-rust-version = "1.94.1"
+rust-version = "1.95"
 license = "Apache-2.0"
 
 
