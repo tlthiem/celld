@@ -411,6 +411,10 @@ TUNING:
                                   predecessor without waiting for its lease, when
                                   the data directory lock proves the exit
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
+  CELLD_HANDLER_IDLE_MS           Time a Worker request may wait for a promise that
+                                  only another request of its isolate can settle
+                                  (default: the operation deadline; 0 waits for
+                                  the handler budget)
   CELLD_SHUTDOWN_REQUEST_GRACE_MS Time a running request has to finish after a
                                   shutdown handoff starts (default: 3000)
   CELLD_SHUTDOWN_WS_LINGER_MS     Time a WebSocket that a shutdown handoff closed

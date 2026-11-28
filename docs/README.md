@@ -537,6 +537,14 @@ after 15 seconds. [`/state`](#feed-an-autoscaler) counts each case
 under `waits`, and the log names it (`peer_tunnel_dead`,
 `peer_tunnel_slow`, `peer_answer_slow`, `route_wait_slow`).
 
+Every wait that celld puts a request in logs one warning after a second,
+while the request still waits: `route_wait_slow`, `peer_tunnel_slow`,
+`peer_answer_slow`, `remote_owner_wait_slow`, `output_gate_slow`, and
+`handler_wait_slow` for a Worker request that awaits a promise of another
+request. A public request that has no response head after
+`CELLD_OPERATION_DEADLINE_MS` logs `public_request_slow` with its method and
+path, whatever holds it, the application's own code included.
+
 Keep the internal listener private as before. In a container, do not
 publish its port. `--advertise` stays the internal address: nodes without a
 peer listener and the fleet members of an older version dial it.
@@ -670,7 +678,7 @@ A node with a region label or a peer listener also writes `region`,
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `mesh` | `region`: the region label. `peer_listener`: the advertised address and the key fingerprint. `durability_spread`: `setting`, `effective` (`any` or `region`), the `ensemble` with the region of each follower, `waiting_for_outside_follower`, and `fleet_proofs`, the batches acknowledged on follower disks. `tls_peers`: the nodes that publish a peer listener. `peer_tls`: counters of refused clients and certificates |
-| `waits` | Waits of calls that this node forwards to the owner of a cell. `route_over_1s`: requests that waited more than a second for a route, each with a `route_wait_slow` log line that names the transition of the cell. `tunnel_over_1s`, `tunnel_timed_out`: tunnel establishments that took more than a second, and the ones abandoned after 4 seconds and tried again. `owner_answer_over_1s`: calls whose owner took more than a second to answer (`peer_answer_slow`). `tunnel_probes`, `tunnel_probes_failed`: idle tunnels that were asked whether their path still works, and the ones that did not answer and were replaced (`peer_tunnel_dead`). `reads_resent`: read-only D1 and KV calls sent again after their owner was lost in flight. `tunnels_established`: tunnels opened |
+| `waits` | Waits of calls that this node forwards to the owner of a cell. `route_over_1s`: requests that waited more than a second for a route, each with a `route_wait_slow` log line that names the transition of the cell. `tunnel_over_1s`, `tunnel_timed_out`: tunnel establishments that took more than a second, and the ones abandoned after 4 seconds and tried again. `owner_answer_over_1s`: calls whose owner took more than a second to answer (`peer_answer_slow`). `tunnel_probes`, `tunnel_probes_failed`: idle tunnels that were asked whether their path still works, and the ones that did not answer and were replaced (`peer_tunnel_dead`). `reads_resent`: read-only D1 and KV calls sent again after their owner was lost in flight. `tunnels_established`: tunnels opened. `handler_idle_over_1s`, `handler_idle_expired`: Worker requests that waited more than a second for a promise that only another request of their isolate can settle (`handler_wait_slow`), and the ones that failed at `CELLD_HANDLER_IDLE_MS` (`handler_wait_expired`). `gate_over_1s`: answers held more than a second for the durability proof of a write (`output_gate_slow`). `owner_wait_over_1s`: forwarded calls that spent more than a second between attempts, because the owner record named a peer that refused them (`remote_owner_wait_slow`). `public_over_deadline`: public requests without a response head after `CELLD_OPERATION_DEADLINE_MS`, whatever held them (`public_request_slow`) |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
 
 A `live_empty` count that persists for more than 30 seconds means that
@@ -994,6 +1002,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_TTL_MS` | The node lease lifetime (default: 10000). See [lease lifetime](#lease-lifetime) |
 | `CELLD_RECOVER_OWN_LEASE` | `1`: a restarted node recovers its predecessor without waiting for the predecessor's lease, when the data directory lock proves that the predecessor exited. See [shut down and roll out a node](#shut-down-and-roll-out-a-node) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
+| `CELLD_HANDLER_IDLE_MS` | Milliseconds that a Worker request may wait with no operation of its own outstanding, for a promise that only another request of its isolate can settle (default: `CELLD_OPERATION_DEADLINE_MS`). The request then fails with a 500 that names this variable, and the isolate takes no new request. `0`: only the handler budget of 300 seconds ends the wait |
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
 | `CELLD_MAX_RESIDENT_CELLS` | The hard limit for resident cells, enforced at admission |
