@@ -347,25 +347,107 @@ pub(crate) struct Peer<'a> {
 /// Idle tunnels per (peer, kind). A sender goes back only after its response
 /// body reaches a clean end, so active replies do not consume the idle bound.
 /// A dropped or poisoned connection reports `is_closed` and is purged on scan.
-static TUNNELS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<TunnelSender>>>> =
-    std::sync::OnceLock::new();
+static TUNNELS: std::sync::OnceLock<
+    std::sync::Mutex<HashMap<String, Vec<(TunnelSender, Instant)>>>,
+> = std::sync::OnceLock::new();
 /// Completed idle tunnels count against this bound. Active calls own their
 /// senders outside the pool, so concurrency cannot evict a reusable tunnel.
 const TUNNEL_POOL_CAP: usize = 64;
 
-fn checkout(key: &str) -> Option<TunnelSender> {
+/// Take an idle tunnel, the most recently used first, with the time it has
+/// been idle.
+fn checkout(key: &str) -> Option<(TunnelSender, std::time::Duration)> {
     let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
     let senders = pool.get_mut(key)?;
-    senders.retain(|sender| !sender.is_closed());
-    let index = senders.iter().position(TunnelSender::is_ready)?;
-    Some(senders.swap_remove(index))
+    senders.retain(|(sender, _)| !sender.is_closed());
+    let index = senders.iter().rposition(|(sender, _)| sender.is_ready())?;
+    let (sender, parked) = senders.remove(index);
+    Some((sender, parked.elapsed()))
+}
+
+/// Drop the tunnels of `key` that have been idle long enough to need a
+/// probe.
+fn discard_idle(key: &str) {
+    let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
+    if let Some(senders) = pool.get_mut(key) {
+        senders.retain(|(_, parked)| parked.elapsed() < TUNNEL_PROBE_IDLE);
+    }
 }
 
 fn park(key: &str, sender: TunnelSender) {
     let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
     let senders = pool.entry(key.to_string()).or_default();
     if senders.len() < TUNNEL_POOL_CAP {
-        senders.push(sender);
+        senders.push((sender, Instant::now()));
+    }
+}
+
+/// Fork: a tunnel that sat idle this long is probed before it carries a
+/// call.
+///
+/// A pooled tunnel is a TCP connection through whatever sits between two
+/// datacenters: an ingress that routes by server name, a NAT, a firewall
+/// that keeps state. Any of them can forget an idle connection, or lose it
+/// in a restart, without a reset in either direction. The tunnel then looks
+/// open. A call written into it is never answered, nothing times out, and
+/// the caller waits until its own client gives up; the next call takes
+/// another tunnel and is answered at once. The call cannot be sent again
+/// after that wait, because nothing proves that the owner did not run it.
+///
+/// So the question is asked before the call: a request with no cell scope,
+/// which the owner's tunnel service refuses from its head without a
+/// dispatch (every release answers it, back to v0.6.3). An answer proves
+/// that the path works. Silence for [`TUNNEL_PROBE_DEADLINE`] drops the
+/// tunnel, and the call goes to a new one. No application request has left
+/// this node at that point.
+///
+/// A tunnel used within the last [`TUNNEL_PROBE_IDLE`] is not probed: its
+/// last answer is the proof. The probe costs one round trip, so a steady
+/// stream of calls pays nothing.
+const TUNNEL_PROBE_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+const TUNNEL_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Ask an idle tunnel whether its path still works. Returns the tunnel when
+/// the owner answered and the tunnel can carry the next request.
+async fn probe(
+    mut sender: TunnelSender,
+    watch: &AnswerWatch<'_>,
+    idle: std::time::Duration,
+) -> Option<TunnelSender> {
+    let started = Instant::now();
+    let request = Request::builder()
+        .method("OPTIONS")
+        .uri("/")
+        .body(full_body(Bytes::new()))
+        .ok()?;
+    let answered = tokio::time::timeout(TUNNEL_PROBE_DEADLINE, async {
+        let response = sender.send_request(request).await.ok()?;
+        // The body must be read to its end, or the tunnel cannot carry
+        // another request.
+        http_body_util::Limited::new(response.into_body(), 4096)
+            .collect()
+            .await
+            .ok()?;
+        sender.ready().await.ok()
+    })
+    .await;
+    celld::waits::count(&celld::waits::TUNNEL_PROBES);
+    match answered {
+        Ok(Some(())) => Some(sender),
+        outcome => {
+            celld::waits::count(&celld::waits::TUNNEL_PROBES_FAILED);
+            tracing::warn!(
+                event = "peer_tunnel_dead",
+                peer = watch.peer,
+                kind = watch.kind,
+                scope = watch.scope,
+                idle_ms = idle.as_millis() as u64,
+                waited_ms = started.elapsed().as_millis() as u64,
+                cause = if outcome.is_err() { "no answer" } else { "failed" },
+                "an idle tunnel did not answer a probe; the call takes a new tunnel"
+            );
+            None
+        }
     }
 }
 
@@ -477,7 +559,25 @@ async fn send_inner(
         kind,
         scope,
     };
-    if let Some(sender) = checkout(&key) {
+    // An idle tunnel proves its path first, so a call never starts on a
+    // tunnel nobody has heard from.
+    let mut pooled = None;
+    while let Some((sender, idle)) = checkout(&key) {
+        if idle < TUNNEL_PROBE_IDLE {
+            pooled = Some(sender);
+            break;
+        }
+        if let Some(sender) = probe(sender, &watch, idle).await {
+            pooled = Some(sender);
+            break;
+        }
+        // The other idle tunnels to this peer took the same path. One
+        // silent probe is the evidence for all of them: asking each in
+        // turn would cost this call one probe deadline per tunnel.
+        discard_idle(&key);
+        break;
+    }
+    if let Some(sender) = pooled {
         match send_on_tunnel(&key, sender, build(body.take().unwrap())?, &watch, true).await {
             Ok(response) => {
                 return Ok(response);

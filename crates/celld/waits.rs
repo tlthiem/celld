@@ -26,8 +26,12 @@ pub static TUNNEL_TIMED_OUT: AtomicU64 = AtomicU64::new(0);
 pub static OWNER_SLOW: AtomicU64 = AtomicU64::new(0);
 /// Read-only calls sent again after their owner was lost in flight.
 pub static READS_RESENT: AtomicU64 = AtomicU64::new(0);
-/// Balancing moves ended because a request arrived for the cell.
+/// Tunnels established to peers.
 pub static TUNNELS_ESTABLISHED: AtomicU64 = AtomicU64::new(0);
+/// Idle tunnels asked whether their path still works before a call.
+pub static TUNNEL_PROBES: AtomicU64 = AtomicU64::new(0);
+/// Idle tunnels dropped because the probe got no answer.
+pub static TUNNEL_PROBES_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// The `waits` object of `/state`.
 pub fn state_json() -> serde_json::Value {
@@ -38,6 +42,8 @@ pub fn state_json() -> serde_json::Value {
         "owner_answer_over_1s": OWNER_SLOW.load(Ordering::Relaxed),
         "reads_resent": READS_RESENT.load(Ordering::Relaxed),
         "tunnels_established": TUNNELS_ESTABLISHED.load(Ordering::Relaxed),
+        "tunnel_probes": TUNNEL_PROBES.load(Ordering::Relaxed),
+        "tunnel_probes_failed": TUNNEL_PROBES_FAILED.load(Ordering::Relaxed),
     })
 }
 

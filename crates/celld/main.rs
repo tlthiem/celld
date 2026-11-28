@@ -4433,6 +4433,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // restore, but a handshake that never completes provably ran nothing.
     let peer_http = celld::mesh::peer_client_builder()
         .connect_timeout(PEER_CONNECT_TIMEOUT)
+        // Fork: a peer connection that sits idle is checked by the kernel,
+        // so a path that died without a reset closes the connection instead
+        // of leaving it in a pool. Between two datacenters such a path is
+        // ordinary: a NAT or a firewall forgets an idle flow.
+        .tcp_keepalive(PEER_TCP_KEEPALIVE)
         // Nagle against delayed ACKs costs tens of milliseconds on every
         // multi-segment peer body. Peer requests are latency-bound, so the
         // socket must write eagerly.
@@ -6075,7 +6080,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
 
 use celld::machine::{
     lease_ttl_ms_from_environment, local_cache_max_bytes_from_environment, random_node_session_id,
-    random_peer_key, DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT,
+    random_peer_key, DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT, PEER_TCP_KEEPALIVE,
 };
 
 /// Signals cancellation when the connection handling this request goes away.
