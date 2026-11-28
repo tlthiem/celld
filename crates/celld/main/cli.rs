@@ -447,6 +447,10 @@ TUNING:
                                   2+ nodes, else every ack waits for the
                                   bucket and writes are much slower
                                   (default: `fleet`; `bucket` always waits)
+  CELLD_PEER_TLS                  `all` (default) reaches every peer that has a
+                                  peer listener over TLS; `cross-region` only
+                                  the peers outside this node's region, and
+                                  the peers inside it at their internal address
   CELLD_DURABILITY_SPREAD         `region` acks a fleet write only when a
                                   follower outside this node's region holds
                                   it, or the bucket does; `any` accepts any

@@ -150,6 +150,16 @@ export async function run() {
   });
   const same = await roll("this build with peer listeners -> the same (steady state)", () => {});
 
+  const scoped = await roll("this build: CELLD_PEER_TLS=cross-region node by node", (node) => {
+    node.env = { ...node.env, CELLD_PEER_TLS: "cross-region" };
+  });
+  const transports = Object.fromEntries((await state(fleet[0])).mesh.tls_peers.filter((peer) => peer.node !== "node-1").map((peer) => [peer.node, peer.transport]));
+  check(
+    "cross-region: node-1 (lon) reaches node-2 (lon) at its internal address and node-3 (waw) over TLS",
+    transports["node-2"] === "plain" && transports["node-3"] === "tls",
+    JSON.stringify(transports),
+  );
+
   section("results");
   const mixed = nodeLog(fleet[0]).split("\n").filter((line) => line.includes("peer_transport_mixed")).length;
   check("the first node with a listener said which peers it still reaches without TLS", mixed >= 2, `${mixed} notes`);
@@ -168,9 +178,9 @@ export async function run() {
     `baseline ${baseline.failed}, hop ${hop1.failed}`,
   );
   check(
-    "fc.1 -> this build, enabling the listeners, and the steady state: no failed request",
-    hop2.failed === 0 && hop3.failed === 0 && same.failed === 0,
-    `fc.1->this ${hop2.failed}; listeners on ${hop3.failed}; steady ${same.failed}`,
+    "fc.1 -> this build, enabling the listeners, the steady state, and the TLS scope change: no failed request",
+    hop2.failed === 0 && hop3.failed === 0 && same.failed === 0 && scoped.failed === 0,
+    `fc.1->this ${hop2.failed}; listeners on ${hop3.failed}; steady ${same.failed}; cross-region ${scoped.failed}`,
   );
   running = false;
   await sleep(500);

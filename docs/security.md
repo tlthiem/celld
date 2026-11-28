@@ -167,7 +167,10 @@ your sites until the secret is replaced.
 The internal listener still serves the operator API without authentication
 and the peer protocol without TLS, to whoever reaches it. Keep it on
 loopback or a private network. Nodes that both have a peer listener do not
-use each other's internal address.
+use each other's internal address, with one exception:
+`CELLD_PEER_TLS=cross-region` keeps the traffic between the nodes of one
+region on the internal addresses. That traffic has the protection of the
+private network and nothing more, as in a fleet without peer listeners.
 
 ## Use the internal operator API
 

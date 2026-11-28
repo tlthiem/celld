@@ -517,6 +517,15 @@ is not possible, advertise a host name that resolves to the public address
 outside the site and to the private address of the node inside it, and use
 the same port number on both. The name carries no trust, so any name works.
 
+If the nodes of a region share one private network, such as one container
+network on one host, `CELLD_PEER_TLS=cross-region` avoids that path. A node
+with this setting uses TLS only for the peers outside its region and
+reaches the peers with its own label at their internal addresses, as a
+fleet without peer listeners does. It needs a region label. Use it only
+when every node with that label is on that network: traffic inside the
+region is then not encrypted, and a node with the same label on another
+network is unreachable.
+
 Keep the internal listener private as before. In a container, do not
 publish its port. `--advertise` stays the internal address: nodes without a
 peer listener and the fleet members of an older version dial it.
@@ -812,7 +821,7 @@ each renewal as `node_lease_attempt` with `elapsed_ms`.
   versions ignore the labels and never use TLS, and the `region` spread
   holds only for the writes of an fc.2 node. A rollback to fc.1 can roll
   after you remove `--peer-listen`, `--peer-advertise`, `--node-region`,
-  and `CELLD_DURABILITY_SPREAD`.
+  `CELLD_PEER_TLS`, and `CELLD_DURABILITY_SPREAD`.
 - **v0.6.2 to v0.6.3: rolling.** A v0.6.3 node no longer trusts the
   emSign ECC Root CA - G3 certificate or the eight compromised eMudhra
   intermediate CA certificates for outbound TLS, so upgrade each node
@@ -927,6 +936,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
 | `CELLD_PEER_LISTEN` | The TLS listener for the peer protocol only. The same as `--peer-listen`. See [Run a fleet across datacenters](#run-a-fleet-across-datacenters) |
 | `CELLD_PEER_ADVERTISE` | The address that other nodes dial for the peer listener, public addresses included. The same as `--peer-advertise` |
+| `CELLD_PEER_TLS` | `all` (default): a node with a peer listener uses TLS for every peer that has one. `cross-region`: only for the peers outside its region; the peers inside it are reached at their internal addresses. It needs `CELLD_REGION` |
 | `CELLD_REGION` | The region label of the node: 1 to 32 lowercase letters, digits, or hyphens. The same as `--node-region` |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
 | `CELLD_WATCH` | The local work directory for SQLite and replication |

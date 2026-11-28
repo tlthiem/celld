@@ -224,6 +224,9 @@ impl From<NodeLeaseWireRaw> for NodeLeaseWire {
         crate::mesh::observe_lease(
             &raw.node,
             raw.expires_ms,
+            raw.region
+                .as_deref()
+                .filter(|region| celld_logic::region::valid_label(region)),
             raw.peer_addr.as_deref(),
             raw.peer_spki_sha256.as_deref(),
         );

@@ -61,16 +61,57 @@ use std::sync::{Arc, Mutex, OnceLock};
 struct NodeMesh {
     region: Option<&'static str>,
     spread: SpreadSetting,
+    tls_scope: TlsScope,
+}
+
+/// `CELLD_PEER_TLS`: which peers this node reaches through their TLS peer
+/// listeners.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsScope {
+    /// Every peer that has one.
+    All,
+    /// Only peers outside this node's region. A peer with this node's label
+    /// is dialed at its internal address, as in a fleet without peer
+    /// listeners: the operator states that a region is one private network.
+    CrossRegion,
+}
+
+impl TlsScope {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::CrossRegion => "cross-region",
+        }
+    }
+}
+
+/// Parse `CELLD_PEER_TLS`. Unset selects `all`.
+pub fn tls_scope_from_environment() -> anyhow::Result<TlsScope> {
+    match crate::env_vars::value("CELLD_PEER_TLS")?.as_deref() {
+        None | Some("all") => Ok(TlsScope::All),
+        Some("cross-region") => Ok(TlsScope::CrossRegion),
+        Some(value) => Err(anyhow!(
+            "CELLD_PEER_TLS must be all or cross-region, not {value:?}"
+        )),
+    }
 }
 
 static NODE: OnceLock<NodeMesh> = OnceLock::new();
 
 /// Record this process's region label and spread setting. Called once at
 /// node startup, before the first lease is published.
-pub fn install_node(region: Option<String>, spread: SpreadSetting) -> anyhow::Result<()> {
+pub fn install_node(
+    region: Option<String>,
+    spread: SpreadSetting,
+    tls_scope: TlsScope,
+) -> anyhow::Result<()> {
     if let Some(region) = &region {
         validate_region(region)?;
     }
+    anyhow::ensure!(
+        !(tls_scope == TlsScope::CrossRegion && region.is_none()),
+        "CELLD_PEER_TLS=cross-region needs a region label: set --node-region or CELLD_REGION"
+    );
     anyhow::ensure!(
         !(spread == SpreadSetting::Region && region.is_none()),
         "CELLD_DURABILITY_SPREAD=region needs a region label: set --node-region or CELLD_REGION"
@@ -80,6 +121,7 @@ pub fn install_node(region: Option<String>, spread: SpreadSetting) -> anyhow::Re
         // is `Copy` and borrows it.
         region: region.map(|region| &*Box::leak(region.into_boxed_str())),
         spread,
+        tls_scope,
     })
     .map_err(|_| anyhow!("the node mesh settings are already installed"))
 }
@@ -101,6 +143,10 @@ pub fn region() -> Option<&'static str> {
 /// The label for a log field or a report: `none` without one.
 pub fn region_name() -> &'static str {
     region().unwrap_or("none")
+}
+
+pub fn tls_scope() -> TlsScope {
+    NODE.get().map_or(TlsScope::All, |node| node.tls_scope)
 }
 
 pub fn spread_setting() -> SpreadSetting {
@@ -151,8 +197,13 @@ pub fn count_fleet_proof() {
 pub fn state_json() -> serde_json::Value {
     let status = SPREAD_STATUS.lock().unwrap().clone().unwrap_or_default();
     let peers: Vec<serde_json::Value> = {
-        let registry = registry().lock().unwrap();
-        let mut peers: Vec<_> = registry.by_node.values().cloned().collect();
+        let mut peers: Vec<_> = registry()
+            .lock()
+            .unwrap()
+            .by_node
+            .values()
+            .cloned()
+            .collect();
         peers.sort_by(|left, right| left.node.cmp(&right.node));
         peers
             .iter()
@@ -161,7 +212,8 @@ pub fn state_json() -> serde_json::Value {
                     "node": route.node,
                     "peer_addr": route.peer_addr,
                     "peer_spki_sha256": route.spki_sha256,
-                    "transport": if tls_dialing() { "tls" } else { "plain" },
+                    "region": route.region,
+                    "transport": transport_name(&route.node),
                 })
             })
             .collect()
@@ -171,6 +223,7 @@ pub fn state_json() -> serde_json::Value {
         "peer_listener": published().map(|(addr, fingerprint)| serde_json::json!({
             "advertise": addr,
             "spki_sha256": fingerprint,
+            "tls": tls_scope().name(),
         })),
         "durability_spread": {
             "setting": spread_setting().name(),
@@ -392,6 +445,8 @@ pub struct PeerRoute {
     pub peer_addr: String,
     /// The published key fingerprint.
     pub spki_sha256: String,
+    /// The node's region label, from the same lease.
+    pub region: Option<String>,
     dial_host: String,
     /// The expiry of the newest lease that published this route.
     expires_ms: AtomicU64,
@@ -444,6 +499,7 @@ fn split_host_port(address: &str) -> Option<(String, u16)> {
 pub fn observe_lease(
     node: &str,
     expires_ms: u64,
+    region: Option<&str>,
     peer_addr: Option<&str>,
     spki_sha256: Option<&str>,
 ) {
@@ -471,7 +527,10 @@ pub fn observe_lease(
         return;
     };
     if let Some(known) = registry.by_node.get(node) {
-        if known.peer_addr == peer_addr && known.spki_sha256 == pin {
+        if known.peer_addr == peer_addr
+            && known.spki_sha256 == pin
+            && known.region.as_deref() == region
+        {
             known.expires_ms.store(expires_ms, Ordering::Relaxed);
             return;
         }
@@ -486,6 +545,7 @@ pub fn observe_lease(
         port,
         peer_addr: peer_addr.to_string(),
         spki_sha256: pin.to_string(),
+        region: region.map(str::to_string),
         dial_host: dial_host.clone(),
         expires_ms: AtomicU64::new(expires_ms),
         seen: Mutex::new(None),
@@ -508,7 +568,15 @@ pub fn route(node: &str) -> Option<Arc<PeerRoute>> {
     if !tls_dialing() {
         return None;
     }
-    registry().lock().unwrap().by_node.get(node).cloned()
+    let route = registry().lock().unwrap().by_node.get(node).cloned()?;
+    if tls_scope() == TlsScope::CrossRegion
+        && celld_logic::region::same(region(), route.region.as_deref())
+    {
+        // The same region is the same private network, by the operator's
+        // word: the internal address, as before the peer listener existed.
+        return None;
+    }
+    Some(route)
 }
 
 /// Whether the newest lease of `node` this process has read publishes a
@@ -529,6 +597,10 @@ pub fn mixed_transport_note(
     let own = published().is_some();
     let theirs = publishes_listener(peer);
     if own == theirs {
+        return None;
+    }
+    if tls_scope() == TlsScope::CrossRegion && celld_logic::region::same(own_region, peer_region) {
+        // Plain inside the region is what this node was told to do.
         return None;
     }
     let place = if celld_logic::region::outside(own_region, peer_region) {
@@ -824,7 +896,13 @@ mod tests {
         let live = now_ms() + HOUR_MS;
 
         // The published key and the proof: accepted.
-        observe_lease("node-a", live, Some("127.0.0.1:9443"), Some(&presented));
+        observe_lease(
+            "node-a",
+            live,
+            None,
+            Some("127.0.0.1:9443"),
+            Some(&presented),
+        );
         verify(&dial_host("node-a"), &der).unwrap();
 
         // A live lease that publishes another key: refused, although the
@@ -833,6 +911,7 @@ mod tests {
         observe_lease(
             "node-a",
             live + 1,
+            None,
             Some("127.0.0.1:9443"),
             Some(&"0".repeat(64)),
         );
@@ -849,13 +928,25 @@ mod tests {
 
         // The same certificate does not prove another node id, even when
         // that node's lease publishes exactly this key.
-        observe_lease("node-b", live, Some("127.0.0.1:9444"), Some(&presented));
+        observe_lease(
+            "node-b",
+            live,
+            None,
+            Some("127.0.0.1:9444"),
+            Some(&presented),
+        );
         assert!(verify(&dial_host("node-b"), &der).is_err());
 
         // A certificate made without the fleet secret is refused even
         // though the lease publishes its key.
         let (_, foreign, foreign_key) = generate_certificate(&[9_u8; 32], "node-c").unwrap();
-        observe_lease("node-c", live, Some("127.0.0.1:9445"), Some(&foreign_key));
+        observe_lease(
+            "node-c",
+            live,
+            None,
+            Some("127.0.0.1:9445"),
+            Some(&foreign_key),
+        );
         let error = verify(&dial_host("node-c"), &foreign).unwrap_err();
         assert!(error.to_string().contains("no fleet proof"), "{error}");
 
@@ -883,6 +974,7 @@ mod tests {
         observe_lease(
             "node-r",
             expired,
+            None,
             Some("127.0.0.1:9450"),
             Some(&"1".repeat(64)),
         );
@@ -898,15 +990,33 @@ mod tests {
     fn an_older_copy_of_a_lease_never_replaces_a_newer_route() {
         let new_pin = "a".repeat(64);
         let old_pin = "b".repeat(64);
-        observe_lease("node-o", 2_000, Some("peer.example:8443"), Some(&new_pin));
+        observe_lease(
+            "node-o",
+            2_000,
+            None,
+            Some("peer.example:8443"),
+            Some(&new_pin),
+        );
         // The fleet sample still carries the lease of the previous process.
-        observe_lease("node-o", 1_000, Some("peer.example:8443"), Some(&old_pin));
+        observe_lease(
+            "node-o",
+            1_000,
+            None,
+            Some("peer.example:8443"),
+            Some(&old_pin),
+        );
         assert_eq!(route_for_test("node-o").spki_sha256, new_pin);
-        observe_lease("node-o", 1_500, None, None);
+        observe_lease("node-o", 1_500, None, None, None);
         assert_eq!(route_for_test("node-o").spki_sha256, new_pin);
         // A renewal keeps the route and moves its expiry.
         let before = dial_host("node-o");
-        observe_lease("node-o", 3_000, Some("peer.example:8443"), Some(&new_pin));
+        observe_lease(
+            "node-o",
+            3_000,
+            None,
+            Some("peer.example:8443"),
+            Some(&new_pin),
+        );
         assert_eq!(dial_host("node-o"), before);
         assert_eq!(
             route_for_test("node-o").expires_ms.load(Ordering::Relaxed),
@@ -920,19 +1030,48 @@ mod tests {
         observe_lease(
             "node-x",
             1,
+            None,
             Some("peer.example:8443"),
             Some(&"a".repeat(64)),
         );
         assert!(url("node-x", "10.0.0.1:8081", "/peer/probe").starts_with("https://n"));
         assert!(url("node-x", "10.0.0.1:8081", "/peer/probe").ends_with(":8443/peer/probe"));
-        observe_lease("node-x", 2, None, None);
+        observe_lease("node-x", 2, None, None, None);
         assert_eq!(
             url("node-x", "10.0.0.1:8081", "/peer/probe"),
             "http://10.0.0.1:8081/peer/probe"
         );
         // A malformed fingerprint is no route.
-        observe_lease("node-x", 3, Some("peer.example:8443"), Some("ABC"));
+        observe_lease("node-x", 3, None, Some("peer.example:8443"), Some("ABC"));
         assert_eq!(transport_name("node-x"), "plain");
+    }
+
+    #[test]
+    fn cross_region_scope_keeps_the_internal_address_inside_the_region() {
+        // The one test that installs the node settings: every other test
+        // uses peers without a label, which this scope never touches.
+        install_node(
+            Some("lon".to_string()),
+            SpreadSetting::Auto,
+            TlsScope::CrossRegion,
+        )
+        .unwrap();
+        enable_tls_dialing();
+        let pin = "c".repeat(64);
+        observe_lease("near", 1, Some("lon"), Some("203.0.113.1:8443"), Some(&pin));
+        observe_lease("far", 1, Some("waw"), Some("203.0.113.2:8443"), Some(&pin));
+        observe_lease("unlabeled", 1, None, Some("203.0.113.3:8443"), Some(&pin));
+        assert_eq!(
+            url("near", "node-near:8081", "/peer/probe"),
+            "http://node-near:8081/peer/probe"
+        );
+        assert_eq!(transport_name("far"), "tls");
+        assert_eq!(transport_name("unlabeled"), "tls");
+        // The lease still publishes the listener, whatever this node dials.
+        assert!(publishes_listener("near"));
+        // A label that changes moves the node to the other transport.
+        observe_lease("near", 2, Some("waw"), Some("203.0.113.1:8443"), Some(&pin));
+        assert_eq!(transport_name("near"), "tls");
     }
 
     #[test]

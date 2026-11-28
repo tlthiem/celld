@@ -3910,6 +3910,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     celld::mesh::install_node(
         settings.node_region.clone(),
         celld::mesh::spread_from_environment()?,
+        celld::mesh::tls_scope_from_environment()?,
     )?;
     let peer_bound = match settings.peer_listen.as_deref() {
         Some(peer_listen) => {

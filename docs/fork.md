@@ -256,6 +256,10 @@ private overlay network.
   has a lease.
 - Two nodes use TLS when both have a peer listener. Every other pair uses
   the internal address, so a fleet enables the listeners one node at a time.
+- `CELLD_PEER_TLS=cross-region` limits TLS to the peers outside the node's
+  region. One advertised address serves every peer, so by default two
+  containers on one host reach each other through the host's public address.
+  This setting keeps them on their container network instead.
 - The listener checks the HMAC on the request head before it reads a body or
   selects a route. A connection that has not authenticated holds one of 256
   slots (64 for one address) for 10 seconds at most.
@@ -332,38 +336,46 @@ every node to fc.2 first, and enable listeners and labels afterwards.
 
 ##### What the tests showed
 
-`scripts/fleet-test.sh`, on one macOS ARM64 machine, lab profile:
+`scripts/fleet-test.sh`, on one macOS ARM64 machine, lab profile. The
+numbers are from one run and show the size of each effect:
 
 - **TLS.** Four nodes whose internal addresses lead nowhere served every
-  cell through every node, and D1 across regions.
+  cell through every node, D1 across regions, and a 1 MiB row.
 - **A stranger.** Plain HTTP and TLS 1.2 got no response. Without
   credentials, every operator path answered 404 and every peer route 401,
   with a 1 MiB body unread. With the fleet secret, a replay, a signature 60
   seconds old, and a signature for another node were refused, and `/state`
   was still 404. A silent client was dropped after 10.0 seconds. Of 200 idle
-  connections from one address, 168 were closed at once.
+  connections from one address, 136 were closed at once.
 - **Certificates.** A lease with another fingerprint: refused. A dialer
   with another fleet secret: refused. After a restart, the peers followed
   the new fingerprint.
-- **Balancing.** 48 cells created on one node ended as 25 and 23 on the two
-  nodes of its region, and none in the other region, which owned no cell.
-- **Drain.** A node that stopped gave its 16 cells to the other node of its
+- **Balancing.** 48 cells created on one node ended as 27 and 21 on the two
+  nodes of its region and none in the other region, whose two nodes owned 8
+  cells against 53.
+- **Drain.** A node that stopped gave its cells to the other node of its
   region. When that node stopped too, the cells went to the other region.
 - **Spread.** With a follower in the other region, a write was acknowledged
-  in 32 ms while the bucket was frozen. With the other region frozen and
+  in 44 ms while the bucket was frozen. With the other region frozen and
   `region` set, a write waited for the whole time the bucket was frozen and
-  was acknowledged 5 ms after it returned, while the follower in its own
-  region was alive. A node with `auto` acknowledged the same write in
-  221 ms through that follower.
-- **Loss of a region.** Six cells took 237 acknowledged writes, 77 of them
+  was acknowledged 3 ms after it returned, while the follower in its own
+  region was alive. A node with `auto` acknowledged the same write in 53 ms
+  through that follower.
+- **Loss of a region.** Six cells took 251 acknowledged writes, 85 of them
   while the bucket was frozen. Then both nodes of the region were killed.
-  The other region served every cell 10 seconds later, with all 237 writes
-  and all acknowledged D1 writes.
-- **Rolling upgrade.** Three nodes under load, about 390 requests for each
-  roll. v0.6.3 restarted with v0.6.3: 1 failed request. v0.6.3 to fc.1: 1.
-  fc.1 to this build: 0. Peer listeners and labels enabled node by node: 0.
-  This build restarted with itself: 0. Every acknowledged write was read
-  back after each roll.
+  The other region served every cell 9.5 seconds later, with all 251 writes
+  and all 37 acknowledged D1 writes.
+- **Rolling upgrade.** Three nodes under load, 240 to 340 requests for each
+  roll, three runs. v0.6.3 restarted with v0.6.3: 1, 0, and 0 failed
+  requests. v0.6.3 to fc.1: 1, 0, and 1, each from a v0.6.3 node that does
+  not retry a call to a stopping owner. fc.1 to this build, peer listeners
+  and labels enabled node by node, this build restarted with itself, and
+  `CELLD_PEER_TLS=cross-region` enabled node by node: 0 in every run. Every
+  acknowledged write was read back after each roll.
+
+The test does not put a real network between the regions. The WAN budget of
+the latency rule, the behavior under packet loss, and a container host that
+reaches its neighbor through its public address are not covered.
 
 ### 0.6.3-fc.1
 
