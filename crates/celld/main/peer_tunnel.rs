@@ -318,6 +318,22 @@ impl std::fmt::Display for StaleTunnelRoute {
 
 impl std::error::Error for StaleTunnelRoute {}
 
+/// The tunnel that would have carried the request was not established, and
+/// no pooled tunnel was tried first, so no application request left this
+/// node. A peer that is starting (it serves only log recovery) or stopping
+/// answers the establishment without the peer protocol header; the caller
+/// can wait and dispatch again without risking a second handler invocation.
+#[derive(Debug)]
+pub(crate) struct TunnelNotEstablished;
+
+impl std::fmt::Display for TunnelNotEstablished {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("peer tunnel was not established")
+    }
+}
+
+impl std::error::Error for TunnelNotEstablished {}
+
 /// Who node A dials and how it proves itself. One borrow carries the
 /// client, the fleet key, and the routed peer's address and name through
 /// an attempt.
@@ -451,6 +467,7 @@ async fn send_inner(
         }
     };
     let mut body = Some(body);
+    let mut pooled_attempt_failed = false;
     if let Some(sender) = checkout(&key) {
         match send_on_tunnel(&key, sender, build(body.take().unwrap())?).await {
             Ok(response) => {
@@ -461,10 +478,18 @@ async fn send_inner(
                     return Err(error);
                 };
                 body = Some(full_body(bytes));
+                pooled_attempt_failed = true;
             }
         }
     }
-    let sender = establish(peer, kind).await?;
+    let sender = match establish(peer, kind).await {
+        Ok(sender) => sender,
+        // The pooled attempt above may have written the request before it
+        // failed, so only an establishment that was the first step of this
+        // call proves that nothing was sent.
+        Err(error) if pooled_attempt_failed => return Err(error),
+        Err(error) => return Err(error.context(TunnelNotEstablished)),
+    };
     send_on_tunnel(&key, sender, build(body.take().unwrap())?).await
 }
 

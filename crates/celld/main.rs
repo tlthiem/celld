@@ -409,6 +409,9 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
     } else if error
         .downcast_ref::<reqwest::Error>()
         .is_some_and(reqwest::Error::is_connect)
+        || error
+            .downcast_ref::<peer_tunnel::TunnelNotEstablished>()
+            .is_some()
     {
         celld_logic::routing::Attempt::NeverConnected
     } else {
@@ -420,6 +423,7 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
 enum RemoteRetryAction {
     Stop,
     Redispatch,
+    RedispatchAfterBackoff,
     WaitForOwner,
 }
 
@@ -477,21 +481,17 @@ impl RemoteRouteRetry {
     }
 
     fn failed(&mut self, attempt: celld_logic::routing::Attempt) -> RemoteRetryAction {
-        match attempt {
-            celld_logic::routing::Attempt::Ambiguous => RemoteRetryAction::Stop,
-            celld_logic::routing::Attempt::NotOwner => {
-                if !self.dispatcher.redispatch(attempt) {
-                    return RemoteRetryAction::Stop;
-                }
+        let remaining_ms = self.deadline_ms.saturating_sub(celld::asyncrt::mono_ms());
+        match self.dispatcher.retry(attempt, remaining_ms) {
+            celld_logic::routing::Retry::Stop => RemoteRetryAction::Stop,
+            celld_logic::routing::Retry::Redispatch => RemoteRetryAction::Redispatch,
+            celld_logic::routing::Retry::RedispatchAfterBackoff => {
+                RemoteRetryAction::RedispatchAfterBackoff
+            }
+            celld_logic::routing::Retry::WaitForOwner => {
                 self.blocked = true;
                 RemoteRetryAction::WaitForOwner
             }
-            celld_logic::routing::Attempt::NeverConnected
-                if self.dispatcher.redispatch(attempt) =>
-            {
-                RemoteRetryAction::Redispatch
-            }
-            celld_logic::routing::Attempt::NeverConnected => RemoteRetryAction::Stop,
         }
     }
 
@@ -521,7 +521,11 @@ impl RemoteRouteRetry {
         let outcome = match action {
             RemoteRetryAction::Stop => RemoteRetryOutcome::Stop,
             RemoteRetryAction::Redispatch => RemoteRetryOutcome::Ready,
-            RemoteRetryAction::WaitForOwner => self.wait(cancel).await,
+            // An owner that did not answer is tried again after the wait:
+            // unlike a rejected generation, nothing proved the route wrong.
+            RemoteRetryAction::RedispatchAfterBackoff | RemoteRetryAction::WaitForOwner => {
+                self.wait(cancel).await
+            }
         };
         if outcome == RemoteRetryOutcome::Ready {
             self.invalidate(app, scope).await;
@@ -2172,6 +2176,21 @@ pub(crate) async fn dispatch_forwarded_fetch(
             );
             stale
         }
+        // The node could not route the request at all: it holds no lease,
+        // or the request waited out a transition here. No handler ran, so
+        // the forwarder resolves the owner again instead of handing this
+        // refusal to the application as the cell's own response.
+        Err(error @ (RequestError::NodeUnavailable | RequestError::NodeFenced)) => {
+            let mut stale = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("route failed: {error:?}"),
+            );
+            stale.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+            stale
+        }
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("route failed: {error:?}"),
@@ -2280,6 +2299,19 @@ pub(crate) async fn dispatch_forwarded_rpc(
             ..
         }) => {
             let mut stale = response(StatusCode::CONFLICT, "stale route");
+            stale.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+            );
+            return peer_response(stale);
+        }
+        // As for a forwarded fetch: nothing ran, so the caller resolves the
+        // owner again instead of failing the RPC.
+        Err(error @ (RequestError::NodeUnavailable | RequestError::NodeFenced)) => {
+            let mut stale = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("route failed: {error:?}"),
+            );
             stale.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
                 hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
