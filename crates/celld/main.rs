@@ -1219,7 +1219,8 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 } else {
                     cancel.as_mut()
                 };
-                dispatcher.report_slow(scope, "the owner record names a peer that refused the call");
+                dispatcher
+                    .report_slow(scope, "the owner record names a peer that refused the call");
                 match dispatcher.wait(cancel).await {
                     RemoteRetryOutcome::Ready => {
                         dispatcher.invalidate(&app, scope).await;
@@ -3084,9 +3085,10 @@ async fn handle_public(
             let abandoned = connection.clone();
             let what = format!("{} {path}", request.method());
             let slow_after = std::time::Duration::from_millis(app.operation_deadline_ms);
+            let serving = named_when_slow(what, slow_after, handle_ingress(request, app, connection));
             celld::asyncrt::select_biased! {
                 "a finished response wins a tie with the shutdown request grace";
-                reply = named_when_slow(what, slow_after, handle_ingress(request, app, connection)) => reply,
+                reply = serving => reply,
                 _ = cut.wait_for(|cut| *cut) => {
                     abandoned.abort_all();
                     drain_response("cut")
