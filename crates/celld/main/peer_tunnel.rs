@@ -318,6 +318,22 @@ impl std::fmt::Display for StaleTunnelRoute {
 
 impl std::error::Error for StaleTunnelRoute {}
 
+/// The tunnel that would have carried the request was not established, and
+/// no pooled tunnel was tried first, so no application request left this
+/// node. A peer that is starting (it serves only log recovery) or stopping
+/// answers the establishment without the peer protocol header; the caller
+/// can wait and dispatch again without risking a second handler invocation.
+#[derive(Debug)]
+pub(crate) struct TunnelNotEstablished;
+
+impl std::fmt::Display for TunnelNotEstablished {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("peer tunnel was not established")
+    }
+}
+
+impl std::error::Error for TunnelNotEstablished {}
+
 /// Who node A dials and how it proves itself. One borrow carries the
 /// client, the fleet key, and the routed peer's address and name through
 /// an attempt.
@@ -451,6 +467,7 @@ async fn send_inner(
         }
     };
     let mut body = Some(body);
+    let mut pooled_attempt_failed = false;
     if let Some(sender) = checkout(&key) {
         match send_on_tunnel(&key, sender, build(body.take().unwrap())?).await {
             Ok(response) => {
@@ -461,10 +478,18 @@ async fn send_inner(
                     return Err(error);
                 };
                 body = Some(full_body(bytes));
+                pooled_attempt_failed = true;
             }
         }
     }
-    let sender = establish(peer, kind).await?;
+    let sender = match establish(peer, kind).await {
+        Ok(sender) => sender,
+        // The pooled attempt above may have written the request before it
+        // failed, so only an establishment that was the first step of this
+        // call proves that nothing was sent.
+        Err(error) if pooled_attempt_failed => return Err(error),
+        Err(error) => return Err(error.context(TunnelNotEstablished)),
+    };
     send_on_tunnel(&key, sender, build(body.take().unwrap())?).await
 }
 
@@ -685,6 +710,24 @@ impl TunnelUpgradeClaim {
     }
 }
 
+/// Set when this node starts its shutdown handoff. A spliced socket belongs
+/// to a cell on another node, so no cell handoff here ever closes it.
+static SPLICE_DRAIN: std::sync::OnceLock<tokio::sync::watch::Sender<bool>> =
+    std::sync::OnceLock::new();
+
+fn splice_drain() -> &'static tokio::sync::watch::Sender<bool> {
+    SPLICE_DRAIN.get_or_init(|| tokio::sync::watch::channel(false).0)
+}
+
+/// Close every WebSocket this node only relays, with code 1012, at the next
+/// frame boundary. The client reconnects through a node that stays. Without
+/// this the relay ended when the process exited: the client saw an abnormal
+/// 1006, and the exit itself waited out the connection grace for a socket
+/// whose owner had no reason to close it.
+pub(crate) fn close_spliced_websockets() {
+    splice_drain().send_replace(true);
+}
+
 /// Splice the upgraded client socket to the tunneled owner: the hop stops
 /// dispatching WebSocket frames and copies bytes until either side closes.
 pub(crate) async fn splice<S>(client: S, parked: TunnelUpgradeClaim) -> anyhow::Result<()>
@@ -696,23 +739,29 @@ where
     let inner = TokioIo::new(inner);
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut inner_read, mut inner_write) = tokio::io::split(inner);
+    let mut drain = splice_drain().subscribe();
     celld::asyncrt::select! {
         _ = tokio::io::copy(&mut client_read, &mut inner_write) => {
             // The client went away; the owner sees EOF through the tunnel
             // and runs its own close dispatch.
         }
-        can_append_close = copy_owner_to_client(&mut inner_read, &mut client_write) => {
+        can_append_close = copy_owner_to_client(&mut inner_read, &mut client_write, &mut drain) => {
             // A second Close fails browser channels. An incomplete frame
             // would consume a synthetic Close as payload, so only append at
             // a frame boundary before the owner starts closing.
             if can_append_close {
+                let reason: &[u8] = if *drain.borrow() {
+                    b"service restart"
+                } else {
+                    b"owner unavailable"
+                };
                 let client = client_read.unsplit(client_write);
                 let mut ws = fastwebsockets::WebSocket::after_handshake(
                     client,
                     fastwebsockets::Role::Server,
                 );
                 let _ = ws
-                    .write_frame(fastwebsockets::Frame::close(1012, b"owner unavailable"))
+                    .write_frame(fastwebsockets::Frame::close(1012, reason))
                     .await;
             }
         }
@@ -720,9 +769,16 @@ where
     Ok(())
 }
 
-/// Return whether owner EOF or a read error leaves room for a failure Close.
-/// A client write failure ends the splice without any further writes.
-async fn copy_owner_to_client<R, W>(owner: &mut R, client: &mut W) -> bool
+/// Return whether owner EOF, a read error, or this node's shutdown leaves
+/// room for a Close. A client write failure ends the splice without any
+/// further writes. A shutdown ends the copy at the first frame boundary; if
+/// the owner already started its own Close, the copy runs to the owner's EOF
+/// as before.
+async fn copy_owner_to_client<R, W>(
+    owner: &mut R,
+    client: &mut W,
+    drain: &mut tokio::sync::watch::Receiver<bool>,
+) -> bool
 where
     R: tokio::io::AsyncRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
@@ -731,8 +787,20 @@ where
 
     let mut scanner = celld_logic::schedule::WebSocketCloseScanner::default();
     let mut buffer = [0u8; 8192];
+    let mut draining = false;
     loop {
-        let read = match owner.read(&mut buffer).await {
+        if draining && scanner.can_append_close() {
+            return true;
+        }
+        let read = celld::asyncrt::select_biased! {
+            "owner bytes already readable are relayed before a shutdown ends the relay";
+            read = owner.read(&mut buffer) => read,
+            _ = drain.wait_for(|draining| *draining), if !draining => {
+                draining = true;
+                continue;
+            }
+        };
+        let read = match read {
             Ok(0) | Err(_) => return scanner.can_append_close(),
             Ok(read) => read,
         };

@@ -341,8 +341,18 @@ ENVIRONMENT:
   CELLD_ASSET_CACHE_BYTES         Asset cache limit
 
 TUNING:
-  CELLD_TTL_MS                    Node lease lifetime (default: 10000)
+  CELLD_TTL_MS                    Node lease lifetime (default: 10000). The lease
+                                  renews at a third of it; values below 3000 log
+                                  a warning
+  CELLD_RECOVER_OWN_LEASE         `1` lets a restarted node recover its exited
+                                  predecessor without waiting for its lease, when
+                                  the data directory lock proves the exit
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
+  CELLD_SHUTDOWN_REQUEST_GRACE_MS Time a running request has to finish after a
+                                  shutdown handoff starts (default: 3000)
+  CELLD_DEPLOY_QUIESCE_MS         Time a deployment move parks new requests
+                                  behind running work (default: 2000; 0 parks
+                                  until CELLD_DEPLOY_MAX_AGE_S)
   CELLD_SHUTDOWN_TOTAL_MS         Complete process stop bound (default: {shutdown_total_ms})
                                   Internal shutdown waits scale with this bound
   CELLD_READY_FLEET_GATE_MS       First-readiness wait for fleet capacity

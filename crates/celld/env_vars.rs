@@ -9,6 +9,27 @@
 use anyhow::{anyhow, bail};
 
 pub const DEFAULT_SHUTDOWN_TOTAL_MS: u64 = 40_000;
+/// How long a shutdown handoff lets a request that already runs finish.
+pub const DEFAULT_SHUTDOWN_REQUEST_GRACE_MS: u64 = 3_000;
+/// How long a generation swap parks new requests behind running work.
+pub const DEFAULT_DEPLOY_QUIESCE_MS: u64 = 2_000;
+
+/// The request grace of a shutdown handoff. Zero cancels running work when
+/// the handoff starts. The grace never exceeds the handoff's no-progress
+/// interval, so it cannot hold a stop past the configured process bound.
+pub fn shutdown_request_grace_ms() -> anyhow::Result<u64> {
+    let grace = with_default(
+        "CELLD_SHUTDOWN_REQUEST_GRACE_MS",
+        DEFAULT_SHUTDOWN_REQUEST_GRACE_MS,
+    )?;
+    Ok(grace.min(shutdown_timing()?.drain_no_progress_ms))
+}
+
+/// The quiesce window of a generation swap. Zero keeps a busy cell quiescing
+/// until `CELLD_DEPLOY_MAX_AGE_S`.
+pub fn deploy_quiesce_ms() -> anyhow::Result<u64> {
+    with_default("CELLD_DEPLOY_QUIESCE_MS", DEFAULT_DEPLOY_QUIESCE_MS)
+}
 
 /// Shared by deployment assembly, managed deployment validation and serving
 /// nodes. Operators must configure the same policy on all three paths.
@@ -234,6 +255,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_CLOUD",
         "CELLD_LTX_COMPACTION",
         "CELLD_LTX_PAGED",
+        "CELLD_RECOVER_OWN_LEASE",
         "CELLD_TRUST_FORWARDED_HEADERS",
         "CELLD_UNSAFE_PUBLIC_ADVERTISE",
     ] {
@@ -273,6 +295,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ALARM_RESIDENT_MS",
         "CELLD_ASSET_CACHE_BYTES",
         "CELLD_DEPLOY_MAX_AGE_S",
+        "CELLD_DEPLOY_QUIESCE_MS",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
@@ -283,6 +306,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_MAX_RSS_MB",
         "CELLD_READY_FLEET_GATE_MS",
         "CELLD_REBALANCE_INTERVAL_MS",
+        "CELLD_SHUTDOWN_REQUEST_GRACE_MS",
     ] {
         optional::<u64>(name)?;
     }
