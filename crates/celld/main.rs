@@ -248,6 +248,24 @@ type HttpReply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 
 const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
 const STALE_ROUTE_VALUE: &str = "stale-owner";
+/// The peer could not route the request at all: it holds no lease yet, or
+/// the request waited out a transition there. No handler ran. Unlike a stale
+/// owner, the same route can work a moment later, so the forwarder tries it
+/// again after a backoff. A forwarder that does not know this value passes
+/// the 503 on as before.
+const UNROUTED_ROUTE_VALUE: &str = "unrouted";
+
+/// A peer answered that it could not route the request. Nothing ran.
+#[derive(Debug)]
+struct PeerUnrouted;
+
+impl std::fmt::Display for PeerUnrouted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("peer could not route the request")
+    }
+}
+
+impl std::error::Error for PeerUnrouted {}
 /// Marks a forwarded fetch whose handler failed on the owner, so the caller's
 /// `stub.fetch()` rejects as it does for a local owner. Without the marker a
 /// remote handler failure looks like an application 500 response.
@@ -412,6 +430,7 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
         || error
             .downcast_ref::<peer_tunnel::TunnelNotEstablished>()
             .is_some()
+        || error.downcast_ref::<PeerUnrouted>().is_some()
     {
         celld_logic::routing::Attempt::NeverConnected
     } else {
@@ -1244,6 +1263,18 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             }),
                         ));
                     }
+                    if response
+                        .headers()
+                        .get(STALE_ROUTE_HEADER)
+                        .is_some_and(|value| value == UNROUTED_ROUTE_VALUE)
+                    {
+                        abort.disarm();
+                        return Err(owner_unreachable(
+                            scope,
+                            &addr,
+                            anyhow::Error::new(PeerUnrouted),
+                        ));
+                    }
                     let status = response.status().as_u16();
                     if status == 101 {
                         // A tunneled upgrade: the inner 101 is the cell's
@@ -1493,6 +1524,14 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     {
                         Some(celld_logic::routing::Attempt::NotOwner)
                     }
+                    Ok(response)
+                        if response
+                            .headers()
+                            .get(STALE_ROUTE_HEADER)
+                            .is_some_and(|value| value == UNROUTED_ROUTE_VALUE) =>
+                    {
+                        Some(celld_logic::routing::Attempt::NeverConnected)
+                    }
                     Ok(_) => None,
                 };
                 if let Some(attempt) = attempt {
@@ -1506,7 +1545,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                         }
                         RemoteRetryOutcome::Stop => match response {
                             Err(error) => anyhow::bail!("remote RPC transport failed: {error:#}"),
-                            Ok(_) => anyhow::bail!("remote RPC owner was stale"),
+                            Ok(_) => anyhow::bail!("remote RPC owner was stale or could not route"),
                         },
                     }
                 }
@@ -2178,18 +2217,18 @@ pub(crate) async fn dispatch_forwarded_fetch(
         }
         // The node could not route the request at all: it holds no lease,
         // or the request waited out a transition here. No handler ran, so
-        // the forwarder resolves the owner again instead of handing this
-        // refusal to the application as the cell's own response.
+        // the forwarder resolves the owner and tries again instead of
+        // handing this refusal to the application as the cell's response.
         Err(error @ (RequestError::NodeUnavailable | RequestError::NodeFenced)) => {
-            let mut stale = response(
+            let mut unrouted = response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("route failed: {error:?}"),
             );
-            stale.headers_mut().insert(
+            unrouted.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+                hyper::header::HeaderValue::from_static(UNROUTED_ROUTE_VALUE),
             );
-            stale
+            unrouted
         }
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -2306,17 +2345,17 @@ pub(crate) async fn dispatch_forwarded_rpc(
             return peer_response(stale);
         }
         // As for a forwarded fetch: nothing ran, so the caller resolves the
-        // owner again instead of failing the RPC.
+        // owner and tries again instead of failing the RPC.
         Err(error @ (RequestError::NodeUnavailable | RequestError::NodeFenced)) => {
-            let mut stale = response(
+            let mut unrouted = response(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("route failed: {error:?}"),
             );
-            stale.headers_mut().insert(
+            unrouted.headers_mut().insert(
                 hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
-                hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
+                hyper::header::HeaderValue::from_static(UNROUTED_ROUTE_VALUE),
             );
-            return peer_response(stale);
+            return peer_response(unrouted);
         }
         Err(error) => Err(anyhow::anyhow!("route failed: {error:?}")),
     };
@@ -3837,6 +3876,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let max_releases = celld::env_vars::positive::<usize>("CELLD_RELEASES")?
         .unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
+    // A lease renews at a third of its lifetime, and a renewal that does
+    // not land before the published expiry fences the node. Below this
+    // value one slow conditional write is enough.
+    let lease_ttl_ms = lease_ttl_ms_from_environment();
+    if lease_ttl_ms < 3_000 {
+        tracing::warn!(
+            event = "lease_ttl_below_tested_floor",
+            lease_ttl_ms,
+            renew_every_ms = lease_ttl_ms / 3,
+            "CELLD_TTL_MS is below 3000; a conditional write to the bucket slower \
+             than the renewal interval can fence this node"
+        );
+    }
     let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
@@ -4556,10 +4608,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let mut deadline_reported = false;
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut first = true;
                 loop {
-                    tick.tick().await;
+                    // The first check usually fails only because this
+                    // node's own lease is not in the bucket yet. A fixed
+                    // one-second cadence then kept a restarted node out of
+                    // its load balancer for a second it had nothing to wait
+                    // for, so the first seconds poll faster.
+                    if !std::mem::take(&mut first) {
+                        let pause = if started.elapsed() < std::time::Duration::from_secs(3) {
+                            std::time::Duration::from_millis(100)
+                        } else {
+                            std::time::Duration::from_secs(1)
+                        };
+                        tokio::time::sleep(pause).await;
+                    }
                     let (current, peers) = tokio::join!(
                         celld::drain_token::read(&bucket),
                         ownership.read_capacity_peers()
@@ -5272,6 +5335,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 "cell handoff started; running requests have the request grace to finish"
             );
             let _ = app.tx.send(Message::ReleaseAll);
+            // A socket this node only relays to a cell elsewhere closes
+            // now too, like the sockets of the cells it hands off.
+            peer_tunnel::close_spliced_websockets();
         }
         handoff_ready
     } else {
