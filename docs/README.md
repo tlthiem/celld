@@ -110,6 +110,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Shut down and roll out a node](#shut-down-and-roll-out-a-node)
 - [Upgrade notes](#upgrade-notes)
 - [Diagnose a fleet](#diagnose-a-fleet)
+- [Change log levels on a running node](#change-log-levels-on-a-running-node)
 - [List Durable Objects](#list-durable-objects)
 - [Hot-cell overload](#hot-cell-overload)
 - [Environment variables](#environment-variables)
@@ -907,6 +908,39 @@ their internal addresses. Each node line
 shows `restoring`, the cold activations in progress. During a rolling
 update, wait for `restoring=0` on every node before you restart the next.
 
+## Change log levels on a running node
+
+A node has two log settings. Both are read at startup, and both can be
+replaced while the node runs. Neither changes what the node does.
+
+| setting | at startup | decides |
+| --- | --- | --- |
+| the filter | `RUST_LOG` (default `info`) | which of celld's own events are written: one level, or a level for each target, as in `info,celld::pool=debug` |
+| the console level | `CELLD_CONSOLE_LEVEL` (default `debug`) | which `console.*` calls of a Worker are written as a `cell_console` line: `off`, `error`, `warn`, `info`, or `debug` |
+
+The console level is a separate setting because every console line is an
+INFO event of the target `cell_console`. The line of `console.error` starts
+with `ERROR`, the line of `console.warn` with `WARN`, and the line of
+`console.debug` with `DEBUG`. A call below the console level writes no line.
+It still reaches a tail Worker and [telemetry](telemetry.md).
+
+`GET /log-level` on the internal listener reports both settings.
+`POST /log-level` replaces one or both:
+
+```sh
+curl http://127.0.0.1:8081/log-level
+# {"console":"debug","filter":"info"}
+curl -X POST http://127.0.0.1:8081/log-level \
+  -d '{"filter":"info,celld::pool=debug","console":"warn"}'
+# {"console":"warn","filter":"info,celld::pool=debug"}
+```
+
+A request with an invalid filter or level answers `400` and changes
+nothing. A change holds until the next request or until the process exits.
+A restarted node reads its environment again. The route is part of the
+[operator API](security.md#use-the-internal-operator-api): it does not
+authenticate the caller, and the peer listener does not serve it.
+
 ## List Durable Objects
 
 ```sh
@@ -1029,7 +1063,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_LTX_HYDRATE_MBPS` | The background fill rate of a paged cell, in MiB per second, one cell at a time per node (default: 16; `0` keeps the cell sparse) |
 | `CELLD_LTX_DURABILITY_TIMEOUT_SECS` | The budget for one durability proof, and for the final snapshot of a handoff (default: 10). A queued write waits at most six budgets. A slow store can need more |
 | `CELLD_TOKIO_THREADS` | Host Tokio worker threads (default: the CPU count). The `host_runtime` log event at startup reports `worker_count` |
-| `RUST_LOG` | The runtime log filter |
+| `RUST_LOG` | The log filter at startup (default: `info`). [`POST /log-level`](#change-log-levels-on-a-running-node) replaces it on a running node |
+| `CELLD_CONSOLE_LEVEL` | Which `console.*` calls of a Worker write a log line: `off`, `error`, `warn`, `info`, or `debug` (default: `debug`, every call) |
 
 An L1 compaction merges at most 256 source objects within a 64 MiB buffer.
 A larger source object spills to temporary files in the cell's local LTX

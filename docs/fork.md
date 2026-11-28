@@ -395,6 +395,67 @@ against 13 in 25 restarts without the pause.
 events: `handler_wait_slow`, `handler_wait_expired`, `output_gate_slow`,
 `output_gate_ended`, `remote_owner_wait_slow`, `public_request_slow`,
 `public_request_ended`.
+Based on 0.6.3-fc.4.
+
+#### Log levels could only change with a restart
+
+**What happened.** The log filter was read from `RUST_LOG` once, when the
+process installed its subscriber. An operator who needed the debug events
+of a node had to restart it, and the restart moved the cells whose
+behaviour the operator wanted to see. A Worker's `console.*` calls were a
+second problem: every call is an INFO event of the target `cell_console`,
+so no filter could keep `console.error` and drop `console.log`, and the
+line of `console.debug` was the same as the line of `console.log`.
+
+**The patch.**
+
+- The subscriber holds its filter in a reload layer.
+  `POST /log-level` on the internal listener takes
+  `{"filter": "...", "console": "..."}` and replaces one or both settings
+  of the running process. `GET /log-level` reports them. Both values are
+  checked before either applies, and a bad one answers `400`. An empty
+  filter is refused, because it would silence the node without an error.
+- `CELLD_CONSOLE_LEVEL` (`off`, `error`, `warn`, `info`, `debug`) is the
+  console level at startup. A `console.*` call below it writes no line.
+  The default is `debug`, which writes every call, as before. The check is
+  one atomic load for each call.
+- The line of `console.debug` starts with `DEBUG`, as the lines of
+  `console.warn` and `console.error` start with `WARN` and `ERROR`.
+- A change writes the INFO event `log_level_changed` with both settings.
+
+`crates/celld/log_control.rs` holds the two settings. `README.md` has the
+section "Change log levels on a running node".
+
+**Not changed.** The console level gates the log line only. A tail Worker
+and the telemetry log records receive every call as before. The peer
+listener does not serve `/log-level`: it serves a fixed list of peer
+routes, and an operator route is not on it. The route does not
+authenticate the caller, like `/shutdown` and `/rebalance/pause` beside it.
+Without `CELLD_CONSOLE_LEVEL` and without a call to the route, a node
+writes the same lines as fc.4, except for the `DEBUG` prefix.
+
+**Verify.** Two nodes, a Worker that calls `console.debug`, `.log`,
+`.info`, `.warn` and `.error` in one request:
+
+| step | result |
+| --- | --- |
+| start with `CELLD_CONSOLE_LEVEL=info`, send the request | four lines, none for `console.debug` |
+| `POST /log-level` with `{"console":"debug"}`, send the request | five lines, the first is `INFO cell_console: DEBUG ...`; the process id is unchanged |
+| `POST /log-level` with `{"console":"warn"}`, send the request | two lines, `WARN ...` and `ERROR ...` |
+| `POST /log-level` with `{"filter":"debug"}` | `GET /log-level` reports `{"console":"warn","filter":"debug"}`, and DEBUG events of celld follow |
+| `POST /log-level` with `{"filter":"celld=loud"}`, `{"console":"verbose"}`, `{}` | `400` each, with the reason; `GET /log-level` reports the earlier values |
+| `PUT /log-level` | `405` |
+
+The unit tests are in `crates/celld/log_control.rs`
+(`cargo test -p celld --lib log_control`): the order of the console
+levels, the level of each console method, the strict startup setting, the
+gate at each level, and the filter check.
+
+##### New settings
+
+| variable | default | effect |
+| --- | --- | --- |
+| `CELLD_CONSOLE_LEVEL` | `debug` | Which `console.*` calls of a Worker write a log line: `off`, `error`, `warn`, `info`, `debug` |
 
 ### 0.6.3-fc.4
 
