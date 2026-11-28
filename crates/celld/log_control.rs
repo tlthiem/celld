@@ -197,7 +197,9 @@ mod tests {
     fn console_level_setting_is_strict() {
         assert_eq!(parse_console_level(None).unwrap(), ConsoleLevel::Debug);
         assert_eq!(parse_console_level(Some("off")).unwrap(), ConsoleLevel::Off);
-        let error = parse_console_level(Some("verbose")).unwrap_err().to_string();
+        let error = parse_console_level(Some("verbose"))
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("CELLD_CONSOLE_LEVEL"), "{error}");
     }
 
