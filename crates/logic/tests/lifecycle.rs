@@ -186,7 +186,10 @@ impl Sim {
         let request = self.request(cell);
         assert_eq!(self.routed.get(&request), Some(&Ok(Route::Local)));
         self.finish(request);
-        assert!(matches!(self.state.phase(cell), Some(Phase::Resident { .. })));
+        assert!(matches!(
+            self.state.phase(cell),
+            Some(Phase::Resident { .. })
+        ));
     }
 
     fn deploy(&mut self, max_age_ms: u64) {
@@ -269,7 +272,10 @@ fn hibernatable_socket_events_wait_for_the_swap_instead_of_starving_it() {
     // One message handler is running when the deployment arrives.
     let running = sim.request("Room:a");
     sim.deploy(60_000);
-    assert!(sim.stops.is_empty(), "the swap waits for the running handler");
+    assert!(
+        sim.stops.is_empty(),
+        "the swap waits for the running handler"
+    );
 
     // The next socket message and an HTTP request both arrive meanwhile.
     let message = 100;
@@ -281,7 +287,11 @@ fn hibernatable_socket_events_wait_for_the_swap_instead_of_starving_it() {
         now_mono_ms: sim.now,
     });
     let http = sim.request("Room:a");
-    assert_eq!(sim.route(message), None, "the message waits for the new runtime");
+    assert_eq!(
+        sim.route(message),
+        None,
+        "the message waits for the new runtime"
+    );
     assert_eq!(sim.route(http), None);
 
     // The handler finishes: nothing else holds the cell, so it swaps, and
@@ -291,7 +301,10 @@ fn hibernatable_socket_events_wait_for_the_swap_instead_of_starving_it() {
     assert_eq!(sim.state.cell_generation("Room:a"), Some(2));
     assert_eq!(sim.route(message), Some(&Ok(Route::Local)));
     assert_eq!(sim.route(http), Some(&Ok(Route::Local)));
-    assert!(sim.state.holds_websocket("Room:a", 7), "the socket survives");
+    assert!(
+        sim.state.holds_websocket("Room:a", 7),
+        "the socket survives"
+    );
 }
 
 #[test]
@@ -326,7 +339,11 @@ fn a_swap_held_by_running_work_stands_down_after_the_quiesce_window() {
     assert_eq!(sim.route(parked), None);
 
     sim.advance(1_999);
-    assert_eq!(sim.route(parked), None, "inside the window the request waits");
+    assert_eq!(
+        sim.route(parked),
+        None,
+        "inside the window the request waits"
+    );
     sim.advance(1);
     assert_eq!(
         sim.route(parked),
@@ -441,7 +458,11 @@ fn a_parked_request_that_is_answered_leaves_no_deadline_behind() {
     sim.deploy(60_000);
     let second = sim.request("Room:a");
     sim.advance(2_000);
-    assert_eq!(sim.route(second), None, "the first episode's timer is stale");
+    assert_eq!(
+        sim.route(second),
+        None,
+        "the first episode's timer is stale"
+    );
     sim.advance(13_000);
     assert_eq!(sim.route(second), Some(&Err(RequestError::NodeUnavailable)));
 }
@@ -490,7 +511,10 @@ fn a_drain_cancels_work_that_outlives_the_request_grace() {
     sim.advance(2_999);
     assert!(sim.cancelled_requests("Room:busy").is_empty());
     sim.advance(1);
-    assert_eq!(sim.cancelled_requests("Room:busy"), BTreeSet::from([running]));
+    assert_eq!(
+        sim.cancelled_requests("Room:busy"),
+        BTreeSet::from([running])
+    );
     // The shell aborts the handler; the cell can now leave.
     sim.event(Event::Cancel { request: running });
     assert_eq!(sim.state.handed_off(), 1);
@@ -505,7 +529,10 @@ fn a_drain_without_a_grace_cancels_at_nomination() {
     sim.resident("Room:busy");
     let running = sim.request("Room:busy");
     sim.event(Event::ReleaseAll);
-    assert_eq!(sim.cancelled_requests("Room:busy"), BTreeSet::from([running]));
+    assert_eq!(
+        sim.cancelled_requests("Room:busy"),
+        BTreeSet::from([running])
+    );
 }
 
 #[test]
@@ -549,7 +576,10 @@ fn an_output_gate_is_admitted_while_the_drain_waits_for_its_handler() {
     // Past the grace the handler is cancelled, and no further gate is
     // admitted for work nothing would cancel.
     sim.advance(3_000);
-    assert_eq!(sim.cancelled_requests("Room:busy"), BTreeSet::from([running]));
+    assert_eq!(
+        sim.cancelled_requests("Room:busy"),
+        BTreeSet::from([running])
+    );
     sim.event(Event::GateRequestAt {
         request: 201,
         cell: "Room:busy".into(),

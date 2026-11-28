@@ -193,12 +193,16 @@ fn lock_blocking(file: &std::fs::File) -> std::io::Result<()> {
 
 #[cfg(not(unix))]
 fn try_lock(_file: &std::fs::File) -> std::io::Result<bool> {
-    Err(std::io::Error::other("no advisory file lock on this platform"))
+    Err(std::io::Error::other(
+        "no advisory file lock on this platform",
+    ))
 }
 
 #[cfg(not(unix))]
 fn lock_blocking(_file: &std::fs::File) -> std::io::Result<()> {
-    Err(std::io::Error::other("no advisory file lock on this platform"))
+    Err(std::io::Error::other(
+        "no advisory file lock on this platform",
+    ))
 }
 
 /// A value that differs between two boots and between two machines.
@@ -312,8 +316,7 @@ mod tests {
         let (lock, _) = acquire(&dir, "node-a/g1").unwrap();
         drop(lock);
         let path = dir.join(LOCK_FILE);
-        let mut holder: Holder =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let mut holder: Holder = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         holder.boot = "another-boot".into();
         std::fs::write(&path, serde_json::to_vec(&holder).unwrap()).unwrap();
         let (_lock, predecessor) = acquire(&dir, "node-a/g2").unwrap();

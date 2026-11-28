@@ -91,9 +91,7 @@ impl TimerSlot {
             Timer::OwnerLogRecoveryRetry { cell, generation } => {
                 Self::OwnerLogRecoveryRetry(cell.clone(), *generation)
             }
-            Timer::SwapQuiesce { cell, generation } => {
-                Self::SwapQuiesce(cell.clone(), *generation)
-            }
+            Timer::SwapQuiesce { cell, generation } => Self::SwapQuiesce(cell.clone(), *generation),
             Timer::ParkedRequests { cell, generation } => {
                 Self::ParkedRequests(cell.clone(), *generation)
             }
