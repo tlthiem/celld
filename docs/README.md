@@ -802,7 +802,10 @@ fetch, RPC, D1, or service operation. A WebSocket client must reconnect.
 To roll out a new version, use the rolling update of your orchestrator:
 stop each node with SIGTERM, wait for its replacement to report healthy,
 and then move to the next node. celld paces the handoffs and readiness
-itself.
+itself. Leave half a second between the healthy report and the next stop:
+the first calls of the new process are then answered before their owner
+stops. Without the pause, a write among them can fail (see the
+[fork notes](fork.md), 0.6.3-fc.5).
 
 `POST /shutdown?handoff=preserve` prepares a same-node restart that keeps
 the ownership records. It cancels cold activations and uploads each

@@ -80,7 +80,7 @@ Only the binding types in the [services table](#services) are available.
 - `passThroughOnException()` has no effect because celld has no CDN fallback.
 - A request can await a promise that another request of the same isolate
   created, for example a lazy initialization kept in a module variable. The
-  operations it starts afterwards belong to it. Cloudflare cancels such a
+  operations it starts afterwards belong to it. Cloudflare ends such a
   request as hung. The promise still depends on the request that created it:
   when that request is cancelled or ends first, nothing settles the promise,
   and each request that awaits it fails after `CELLD_HANDLER_IDLE_MS`

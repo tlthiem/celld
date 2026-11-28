@@ -286,9 +286,9 @@ token.
   and the isolate; after `CELLD_HANDLER_IDLE_MS` (default: the operation
   deadline) it fails with a 500 that names the variable, logs
   `handler_wait_expired`, and the isolate takes no new request, so the next
-  request evaluates the module again. Cloudflare cancels such a request as
-  hung at once; celld cannot, because another request can still settle the
-  promise.
+  request evaluates the module again. Cloudflare ends a request in this
+  state as hung at once; celld cannot, because another request can still
+  settle the promise.
 - An application should keep the settled value in the module variable, not
   the pending promise.
 
@@ -300,10 +300,13 @@ handler budget itself.
 answers 300 ms later. A second request awaits the promise and then starts
 one more operation of 500 ms.
 
-| the second request, then | v0.6.3, 0.6.3-fc.1, 0.6.3-fc.4 | this release |
+| the second request, then | 0.6.3-fc.4 | this release |
 | --- | --- | --- |
 | nothing | answered | answered |
 | a timer, an RPC, a Durable Object fetch, a D1 query, a KV get | no answer | answered |
+
+v0.6.3 and 0.6.3-fc.1 give no answer either, for the timer and for the RPC,
+the two cases tried there.
 
 The first request's client hangs up before the promise settles; later
 requests await the promise (`CELLD_HANDLER_IDLE_MS=3000`):
