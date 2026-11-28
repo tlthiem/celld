@@ -2581,7 +2581,12 @@ impl Actor {
                     peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(operation_deadline_ms),
                     swap_quiesce_ms: crate::env_vars::deploy_quiesce_ms()?,
-                    drain_grace_ms: crate::env_vars::shutdown_request_grace_ms()?,
+                    drain_grace_ms: {
+                        // Refuse a bad linger at startup, not at the first
+                        // handoff that reads it.
+                        crate::env_vars::validate_websocket_close_linger()?;
+                        crate::env_vars::shutdown_request_grace_ms()?
+                    },
                     owner_log_recovery_backoff_ms: crate::env_vars::positive_or(
                         "CELLD_RECOVERY_RETRY_MS",
                         DEFAULT_OWNER_LOG_RECOVERY_BACKOFF_MS,
@@ -3631,6 +3636,7 @@ impl Actor {
                 websockets,
                 alarm,
                 keep_hibernatable,
+                graceful,
             } => {
                 self.handoff_timings
                     .entry(cell.clone())
@@ -3657,7 +3663,24 @@ impl Actor {
                 if let (Some(runtime), Some(op)) = (&self.host, alarm) {
                     runtime.abort_alarm(&cell, op);
                 }
-                if !websockets.is_empty() {
+                if graceful {
+                    // An orderly close belongs to the socket's own task: it
+                    // sends the close frame, delivers what the client sent
+                    // before it saw that frame, and reports the socket
+                    // closed. A socket with no such task (one the object
+                    // dialed, or a pair inside this process) is cut here.
+                    for websocket in websockets {
+                        if crate::js::ws_drain_close(websocket, 1012, "service restart") {
+                            continue;
+                        }
+                        crate::js::ws_close(websocket, 1012, "service restart");
+                        crate::js::ws_unregister(websocket);
+                        immediate.push_back(Event::WebSocketClosed {
+                            cell: cell.clone(),
+                            websocket,
+                        });
+                    }
+                } else if !websockets.is_empty() {
                     if keep_hibernatable {
                         for websocket in &websockets {
                             crate::js::ws_close(*websocket, 1012, "service restart");

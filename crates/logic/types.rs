@@ -1175,6 +1175,13 @@ pub enum Effect {
         /// and auto-response pair survive. A shutdown handoff lists every
         /// socket and forgets the pair, because the cell is leaving.
         keep_hibernatable: bool,
+        /// Fork: close the listed sockets in order instead of cutting them.
+        /// The shell sends the close frame, keeps delivering the frames the
+        /// client sent before it saw that close, and reports each socket
+        /// with `WebSocketClosed` when it has ended. The core holds the cell
+        /// until then. A shutdown handoff inside its request grace asks for
+        /// this; every cancel is abrupt.
+        graceful: bool,
     },
     Restore {
         op: OpId,

@@ -538,6 +538,8 @@ pub struct WsRegistry {
     pub(crate) outputs: HashMap<u64, tokio::sync::mpsc::UnboundedSender<WsOut>>,
     pub metadata: HashMap<u64, WsMeta>,
     pub(crate) worker_handoffs: HashMap<u64, WsPullSender>,
+    /// Fork: the sockets whose task can close in order. See `ws_drain_close`.
+    pub(crate) drains: HashMap<u64, tokio::sync::oneshot::Sender<(u16, String)>>,
 }
 impl WsRegistry {
     #[doc(hidden)]
@@ -552,6 +554,7 @@ impl WsRegistry {
 
     fn unregister(&mut self, id: u64) -> Option<WsMeta> {
         self.outputs.remove(&id);
+        self.drains.remove(&id);
         self.metadata.remove(&id)
     }
 
@@ -1299,6 +1302,25 @@ pub fn ws_close(id: u64, code: u16, reason: &str) {
         .lock()
         .unwrap()
         .emit(id, WsOut::Close(code, reason.to_string()));
+}
+
+/// Fork: let the task of socket `id` close it in order when a handoff asks.
+///
+/// The receiver resolves once, with the close code and reason. The task then
+/// sends the close frame and keeps reading for a bounded time, so a frame the
+/// client sent before it saw the close still reaches the cell. A socket with
+/// no receiver here is cut as before.
+pub fn ws_register_drain(id: u64) -> tokio::sync::oneshot::Receiver<(u16, String)> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    ws_registry().lock().unwrap().drains.insert(id, tx);
+    rx
+}
+
+/// Fork: ask the task of socket `id` to close it in order. False when no
+/// task can: the caller then closes the socket at once and reports it.
+pub fn ws_drain_close(id: u64, code: u16, reason: &str) -> bool {
+    let drain = ws_registry().lock().unwrap().drains.remove(&id);
+    drain.is_some_and(|drain| drain.send((code, reason.to_string())).is_ok())
 }
 
 /// Break a cell's sockets: the output gate could not prove a write durable, so

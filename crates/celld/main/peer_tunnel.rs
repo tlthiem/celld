@@ -733,43 +733,116 @@ pub(crate) fn close_spliced_websockets() {
 
 /// Splice the upgraded client socket to the tunneled owner: the hop stops
 /// dispatching WebSocket frames and copies bytes until either side closes.
+///
+/// Fork: when this node's shutdown ends the relay, the hop sends the client
+/// a Close and then keeps relaying what the client sent before it saw that
+/// Close. It stops at the client's own Close, which answers the hop and is
+/// not for the owner, at the end of the stream, or after the linger. Ended
+/// at once, the relay dropped those frames: the client had sent them on an
+/// open socket, and the owner, which stays, never saw them.
 pub(crate) async fn splice<S>(client: S, parked: TunnelUpgradeClaim) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use tokio::io::AsyncWriteExt;
+
     let upgrade = parked.into_upgrade();
     let inner = upgrade.await?;
     let inner = TokioIo::new(inner);
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut inner_read, mut inner_write) = tokio::io::split(inner);
     let mut drain = splice_drain().subscribe();
-    celld::asyncrt::select! {
-        _ = tokio::io::copy(&mut client_read, &mut inner_write) => {
+    let hop_closed = std::sync::atomic::AtomicBool::new(false);
+    // One future owns the client's direction for the whole splice, so the
+    // bytes it holds between a read and a write are never dropped while the
+    // relay still runs.
+    let client_to_owner = copy_client_to_owner(&mut client_read, &mut inner_write, &hop_closed);
+    let mut client_to_owner = std::pin::pin!(client_to_owner);
+    let linger = celld::asyncrt::select! {
+        _ = &mut client_to_owner => {
             // The client went away; the owner sees EOF through the tunnel
             // and runs its own close dispatch.
+            None
         }
         can_append_close = copy_owner_to_client(&mut inner_read, &mut client_write, &mut drain) => {
             // A second Close fails browser channels. An incomplete frame
             // would consume a synthetic Close as payload, so only append at
             // a frame boundary before the owner starts closing.
             if can_append_close {
-                let reason: &[u8] = if *drain.borrow() {
+                let draining = *drain.borrow();
+                let reason: &[u8] = if draining {
                     b"service restart"
                 } else {
                     b"owner unavailable"
                 };
-                let client = client_read.unsplit(client_write);
-                let mut ws = fastwebsockets::WebSocket::after_handshake(
-                    client,
-                    fastwebsockets::Role::Server,
-                );
-                let _ = ws
-                    .write_frame(fastwebsockets::Frame::close(1012, reason))
-                    .await;
+                // From here the client's Close answers this hop.
+                hop_closed.store(true, std::sync::atomic::Ordering::Release);
+                let frame = server_close_frame(1012, reason);
+                let written = client_write.write_all(&frame).await.is_ok()
+                    && client_write.flush().await.is_ok();
+                // An owner that is gone takes no more frames, so only a
+                // shutdown of this hop has anything left to relay.
+                (written && draining).then(celld::env_vars::websocket_close_linger)
+            } else {
+                None
             }
         }
+    };
+    if let Some(linger) = linger.filter(|linger| !linger.is_zero()) {
+        let _ = tokio::time::timeout(linger, &mut client_to_owner).await;
     }
     Ok(())
+}
+
+/// An unmasked Close frame, as a server sends it. `reason` is at most 123
+/// bytes, the limit of a control frame.
+fn server_close_frame(code: u16, reason: &[u8]) -> Vec<u8> {
+    debug_assert!(reason.len() <= 123);
+    let mut frame = Vec::with_capacity(4 + reason.len());
+    frame.push(0x88);
+    frame.push(2 + reason.len() as u8);
+    frame.extend_from_slice(&code.to_be_bytes());
+    frame.extend_from_slice(reason);
+    frame
+}
+
+/// Relay the client's bytes to the owner until the client stops, the owner
+/// stops taking them, or, once this hop has sent its own Close, the client
+/// answers it. That answer is withheld: the owner's socket then ends as it
+/// does when the hop goes away, and the frames before it have reached the
+/// owner in order.
+async fn copy_client_to_owner<R, W>(
+    client: &mut R,
+    owner: &mut W,
+    hop_closed: &std::sync::atomic::AtomicBool,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut scanner = celld_logic::schedule::WebSocketFrameScanner::default();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = match client.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        // The scan runs from the first byte, so the frame boundaries are
+        // known when a shutdown starts. It decides nothing before that: a
+        // Close the client sends on its own goes to the owner like any frame.
+        let close_at = scanner.find_close(&buffer[..read]);
+        let forward = match close_at {
+            Some(at) if hop_closed.load(std::sync::atomic::Ordering::Acquire) => at,
+            _ => read,
+        };
+        if owner.write_all(&buffer[..forward]).await.is_err() || owner.flush().await.is_err() {
+            return;
+        }
+        if forward < read {
+            return;
+        }
+    }
 }
 
 /// Return whether owner EOF, a read error, or this node's shutdown leaves

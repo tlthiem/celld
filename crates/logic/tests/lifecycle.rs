@@ -44,6 +44,9 @@ struct Sim {
     timers: Vec<(u64, Timer)>,
     routed: BTreeMap<RequestId, Result<Route, RequestError>>,
     cancelled: Vec<(CellId, Vec<RequestId>, Vec<WebSocketId>)>,
+    /// The sockets of each orderly close, and of each cut.
+    orderly_closes: Vec<(CellId, Vec<WebSocketId>)>,
+    cuts: Vec<(CellId, Vec<WebSocketId>)>,
     durability_proofs: Vec<CellId>,
     stops: Vec<(CellId, StopCause)>,
     /// Effects of these kinds are recorded and left unanswered.
@@ -62,6 +65,8 @@ impl Sim {
             timers: Vec::new(),
             routed: BTreeMap::new(),
             cancelled: Vec::new(),
+            orderly_closes: Vec::new(),
+            cuts: Vec::new(),
             durability_proofs: Vec::new(),
             stops: Vec::new(),
             withhold_stop: false,
@@ -156,8 +161,14 @@ impl Sim {
                 cell,
                 requests,
                 websockets,
+                graceful,
                 ..
             } => {
+                if graceful {
+                    self.orderly_closes.push((cell.clone(), websockets.clone()));
+                } else {
+                    self.cuts.push((cell.clone(), websockets.clone()));
+                }
                 self.cancelled.push((cell, requests, websockets));
                 None
             }
@@ -232,6 +243,35 @@ impl Sim {
                 container_reserved_bytes: 0,
             },
             now_mono_ms: self.now,
+        });
+    }
+
+    /// Route one frame of an open socket, as the socket's task does.
+    fn frame(&mut self, cell: &str, websocket: WebSocketId) -> RequestId {
+        let request = self.next_request;
+        self.next_request += 1;
+        self.event(Event::WebSocketRequestAt {
+            request,
+            cell: cell.into(),
+            websocket,
+            now_ms: self.now,
+            now_mono_ms: self.now,
+        });
+        request
+    }
+
+    fn open_socket(&mut self, cell: &str, websocket: WebSocketId, kind: WebSocketKind) {
+        self.event(Event::WebSocketOpened {
+            cell: cell.into(),
+            websocket,
+            kind,
+        });
+    }
+
+    fn close_socket(&mut self, cell: &str, websocket: WebSocketId) {
+        self.event(Event::WebSocketClosed {
+            cell: cell.into(),
+            websocket,
         });
     }
 
@@ -621,4 +661,149 @@ fn a_cell_nominated_after_the_grace_is_cancelled_at_nomination() {
         .flat_map(|(_, requests, _)| requests.iter().copied())
         .collect();
     assert!(all.contains(&second), "the grace is over for every cell");
+}
+
+// ---- orderly socket close in a drain (0.6.3-fc.4) -----------------------
+
+#[test]
+fn a_drain_closes_an_idle_cells_socket_in_order_and_waits_for_it() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.open_socket("Room:a", 7, WebSocketKind::Hibernatable);
+
+    sim.event(Event::ReleaseAll);
+    assert_eq!(sim.orderly_closes, vec![("Room:a".to_string(), vec![7])]);
+    assert!(sim.cuts.is_empty());
+    // The cell has no running work, and still it stays: its socket can
+    // deliver a frame the client sent before it saw the close.
+    assert!(matches!(
+        sim.state.phase("Room:a"),
+        Some(Phase::Resident { .. })
+    ));
+    assert_eq!(sim.state.handed_off(), 0);
+    assert_eq!(sim.state.closing_websockets("Room:a"), 1);
+    assert!(sim.durability_proofs.is_empty());
+
+    // The socket's task reports the close: the cell leaves.
+    sim.close_socket("Room:a", 7);
+    assert_eq!(sim.state.handed_off(), 1);
+    assert_eq!(sim.durability_proofs, vec!["Room:a".to_string()]);
+}
+
+#[test]
+fn a_frame_that_crosses_the_close_runs_before_the_cell_leaves() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.open_socket("Room:a", 7, WebSocketKind::Hibernatable);
+    sim.event(Event::ReleaseAll);
+
+    // A frame of the closing socket runs here, on the node that still owns
+    // the cell. An ordinary request waits for the successor.
+    let frame = sim.frame("Room:a", 7);
+    assert_eq!(sim.route(frame), Some(&Ok(Route::Local)));
+    let request = sim.request("Room:a");
+    assert_eq!(sim.route(request), None);
+
+    // The socket ends while the frame's handler still runs. The final
+    // durability proof must cover what the handler writes, so it has not
+    // started.
+    sim.close_socket("Room:a", 7);
+    assert_eq!(sim.state.handed_off(), 0);
+    assert!(sim.durability_proofs.is_empty());
+
+    sim.finish(frame);
+    assert_eq!(sim.durability_proofs, vec!["Room:a".to_string()]);
+    assert_eq!(sim.state.handed_off(), 1);
+    assert!(matches!(sim.route(request), Some(Ok(Route::Remote { node, .. })) if node == "node-b"));
+    assert!(sim.cancelled_requests("Room:a").is_empty());
+}
+
+#[test]
+fn every_socket_of_the_cell_must_report_before_it_leaves() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.open_socket("Room:a", 7, WebSocketKind::Hibernatable);
+    sim.open_socket("Room:a", 8, WebSocketKind::Regular);
+    sim.event(Event::ReleaseAll);
+    assert_eq!(sim.orderly_closes, vec![("Room:a".to_string(), vec![7, 8])]);
+
+    sim.close_socket("Room:a", 8);
+    assert_eq!(sim.state.handed_off(), 0);
+    sim.close_socket("Room:a", 7);
+    assert_eq!(sim.state.handed_off(), 1);
+}
+
+#[test]
+fn the_request_grace_cuts_a_socket_that_does_not_report() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.open_socket("Room:a", 7, WebSocketKind::Hibernatable);
+    sim.event(Event::ReleaseAll);
+    sim.advance(2_999);
+    assert!(sim.cuts.is_empty());
+    assert_eq!(sim.state.handed_off(), 0);
+
+    // The grace ends: the socket is cut, and the core no longer waits for
+    // an orderly close. The shell reports the cut socket closed.
+    sim.advance(1);
+    assert_eq!(sim.cuts, vec![("Room:a".to_string(), vec![7])]);
+    assert_eq!(sim.state.closing_websockets("Room:a"), 0);
+    sim.close_socket("Room:a", 7);
+    assert_eq!(sim.state.handed_off(), 1);
+}
+
+#[test]
+fn a_cell_nominated_after_the_grace_has_its_sockets_cut() {
+    let mut sim = Sim::new(Config {
+        max_releases: 1,
+        ..config()
+    });
+    sim.resident("Room:a");
+    sim.resident("Room:b");
+    sim.open_socket("Room:a", 1, WebSocketKind::Hibernatable);
+    sim.open_socket("Room:b", 2, WebSocketKind::Hibernatable);
+    sim.event(Event::ReleaseAll);
+    assert_eq!(sim.orderly_closes.len(), 1, "one cell holds the only permit");
+    let (first, first_socket) = sim.orderly_closes[0].clone();
+    let (second, second_socket) = if first == "Room:a" {
+        ("Room:b", 2)
+    } else {
+        ("Room:a", 1)
+    };
+
+    sim.advance(3_000);
+    sim.close_socket(&first, first_socket[0]);
+    // The second cell is nominated after the grace: no orderly close.
+    assert_eq!(sim.orderly_closes.len(), 1);
+    assert!(sim
+        .cuts
+        .iter()
+        .any(|(cell, sockets)| cell == second && sockets == &vec![second_socket]));
+}
+
+#[test]
+fn a_drain_without_a_grace_cuts_sockets_at_nomination() {
+    let mut sim = Sim::new(Config {
+        drain_grace_ms: 0,
+        ..config()
+    });
+    sim.resident("Room:a");
+    sim.open_socket("Room:a", 7, WebSocketKind::Hibernatable);
+    sim.event(Event::ReleaseAll);
+    assert!(sim.orderly_closes.is_empty());
+    assert_eq!(sim.cuts, vec![("Room:a".to_string(), vec![7])]);
+}
+
+#[test]
+fn a_forced_swap_still_cuts_its_regular_sockets() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.open_socket("Room:a", 7, WebSocketKind::Regular);
+    sim.deploy(0);
+    sim.advance(1);
+    assert!(sim.orderly_closes.is_empty());
+    assert!(sim
+        .cuts
+        .iter()
+        .any(|(cell, sockets)| cell == "Room:a" && sockets == &vec![7]));
 }

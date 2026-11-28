@@ -489,6 +489,11 @@ struct Cell {
     /// The shutdown drain already cancelled this cell's activity, at its
     /// nomination or when the request grace ended. It asks once.
     drain_cancelled: bool,
+    /// Fork: sockets the shutdown drain asked the shell to close in order.
+    /// Each one can still deliver a frame its client sent before it saw the
+    /// close, so the cell stays resident until the shell reports the socket
+    /// closed, or until the request grace cancels the cell.
+    closing_websockets: BTreeSet<WebSocketId>,
     /// The deadline now watching the requests parked on this cell, if any.
     parked_generation: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -629,6 +634,7 @@ impl Default for Cell {
             swap_deferred: false,
             swap_quiesce_generation: None,
             drain_cancelled: false,
+            closing_websockets: BTreeSet::new(),
             parked_generation: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -1054,6 +1060,13 @@ impl State {
     /// even when its residency looks unremarkable.
     pub fn host_websockets(&self) -> usize {
         self.cells.values().map(|cell| cell.websockets.len()).sum()
+    }
+
+    /// Sockets of this cell that a shutdown drain is closing in order.
+    pub fn closing_websockets(&self, id: &str) -> usize {
+        self.cells
+            .get(id)
+            .map_or(0, |cell| cell.closing_websockets.len())
     }
 
     /// Does this cell still hold that socket? False when the core declined
@@ -5466,6 +5479,7 @@ impl State {
                     websockets,
                     alarm,
                     keep_hibernatable: true,
+                    graceful: false,
                 });
                 continue;
             }
@@ -5654,6 +5668,9 @@ impl State {
             _ => None,
         };
         let websockets = cell.websockets.keys().copied().collect();
+        // The cut ends every orderly close: the shell closes each socket
+        // now and reports it, so nothing is left to wait for.
+        cell.closing_websockets.clear();
         self.cancel_cell_outputs(id, effects);
         effects.push(Effect::CancelCellActivity {
             cell: id.to_string(),
@@ -5661,6 +5678,7 @@ impl State {
             websockets,
             alarm,
             keep_hibernatable: false,
+            graceful: false,
         });
     }
 
@@ -6003,13 +6021,26 @@ impl State {
                 // socket whose cell goes idle before the grace ends. The
                 // effect also tells the shell that the cell entered the
                 // handoff cohort, whether or not it holds a socket.
-                let websockets = cell.websockets.keys().copied().collect();
+                //
+                // The close is orderly. A client keeps sending until it
+                // sees the close frame, and the shell has frames it read
+                // and did not route yet. Cut at once, those frames were
+                // read off the socket and never reached the object, and
+                // the client had no way to know. So the shell sends the
+                // close, delivers what the client sent before it saw that
+                // close, and reports the socket closed; the cell stays
+                // resident until every socket has reported, and its final
+                // durability proof then covers what those frames wrote.
+                // The request grace bounds the wait as it bounds a handler.
+                let websockets: Vec<WebSocketId> = cell.websockets.keys().copied().collect();
+                cell.closing_websockets = websockets.iter().copied().collect();
                 effects.push(Effect::CancelCellActivity {
                     cell: id.clone(),
                     requests: Vec::new(),
                     websockets,
                     alarm: None,
                     keep_hibernatable: false,
+                    graceful: true,
                 });
             }
             in_flight += 1;
@@ -6062,6 +6093,7 @@ impl State {
                 websockets,
                 alarm: None,
                 keep_hibernatable: false,
+                graceful: false,
             });
         }
         effects.push(Effect::ReleaseOwner {
@@ -6160,6 +6192,15 @@ impl State {
             return Err(EvictRefusal::AlarmImminent);
         }
         if self.is_active(id) {
+            return Err(EvictRefusal::CellActive);
+        }
+        // A socket in its orderly close can still deliver a frame. The
+        // drain pump comes back when the shell reports the socket closed.
+        if cell
+            .closing_websockets
+            .iter()
+            .any(|websocket| cell.websockets.contains_key(websocket))
+        {
             return Err(EvictRefusal::CellActive);
         }
         let Phase::Resident { epoch } = cell.phase else {
@@ -6815,6 +6856,7 @@ impl State {
     fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
         if let Some(cell) = self.cells.get_mut(id) {
             cell.websockets.remove(&websocket);
+            cell.closing_websockets.remove(&websocket);
         }
         self.shed_one(effects);
     }

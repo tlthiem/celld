@@ -694,7 +694,7 @@ pub(crate) async fn outbound_websocket_task(
     // replies on the same socket, so nothing about that changes here.
     let (close, _writer) = {
         let sink = &sink;
-        pump_cell_socket(socket, &mut outputs, true, move |data| {
+        pump_cell_socket(socket, &mut outputs, true, None, move |data| {
             sink.message(id, data)
         })
         .await
@@ -742,6 +742,31 @@ enum CloseInitiator {
     Peer,
     Application,
     Transport,
+    /// Fork: a handoff closed the socket in order. See `OrderlyClose`.
+    Handoff,
+}
+
+/// Fork: how a handoff closes a socket without losing a frame.
+///
+/// A handoff used to put a close frame in the socket's output queue and
+/// forget the socket. The pump wrote the frame and stopped, and with it the
+/// read: a frame the reader had taken off the socket and was still routing
+/// was dropped, and so was every frame the client sent before the close
+/// frame reached it. The client had sent those on an open socket and never
+/// learned that they went nowhere.
+///
+/// The orderly close is the closing handshake of RFC 6455, section 7.1.2.
+/// The pump writes the close frame and keeps reading. The client answers a
+/// close frame with its own, after everything it sent before, so every data
+/// frame that arrives until then is one the client sent on an open socket,
+/// and the pump delivers it. The client's close frame, the end of the
+/// stream, or `linger` ends the read. Frames the cell sends after the close
+/// frame are dropped, because nothing may follow a close frame.
+pub(super) struct OrderlyClose {
+    /// Resolves with the close code and reason when the handoff asks.
+    pub(super) signal: tokio::sync::oneshot::Receiver<(u16, String)>,
+    /// How long to read after the close frame. Zero reads nothing more.
+    pub(super) linger: std::time::Duration,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -809,6 +834,7 @@ async fn pump_cell_socket<S, F, Fut>(
     socket: fastwebsockets::WebSocket<S>,
     outputs: &mut mpsc::UnboundedReceiver<celld::js::WsOut>,
     outbound_close_is_clean: bool,
+    orderly: Option<OrderlyClose>,
     mut inbound: F,
 ) -> (PumpClose, SocketWriter<S>)
 where
@@ -827,6 +853,18 @@ where
         initiator: CloseInitiator::Transport,
     };
     let (stop_writer, mut stopped) = tokio::sync::oneshot::channel::<()>();
+    // Fork: the state of an orderly close, shared by the two directions.
+    // `stop_reading` ends the read between two frames. `routing` is true
+    // while the reader hands a frame to the cell: the writer never ends the
+    // pump on its own inside that window, because dropping the read there
+    // drops a frame the node already took off the socket.
+    let (linger, mut orderly_signal) = match orderly {
+        Some(orderly) => (orderly.linger, Some(orderly.signal)),
+        None => (std::time::Duration::ZERO, None),
+    };
+    let stop_reading = std::sync::atomic::AtomicBool::new(false);
+    let (routing, mut routing_seen) = tokio::sync::watch::channel(false);
+    let handoff_close: std::sync::Mutex<Option<(u16, String)>> = std::sync::Mutex::new(None);
     {
         let obligated_writer = writer.clone();
         let mut obligated = move |frame: WsFrame<'_>| {
@@ -846,18 +884,28 @@ where
 
         let read = async {
             loop {
+                if stop_reading.load(std::sync::atomic::Ordering::Acquire) {
+                    return None;
+                }
                 let Ok(frame) = reader.read_frame(&mut obligated).await else {
                     return None;
                 };
                 let delivered = match frame.opcode {
                     OpCode::Text => {
-                        inbound(celld::js::WsIn::Text(
+                        routing.send_replace(true);
+                        let delivered = inbound(celld::js::WsIn::Text(
                             String::from_utf8_lossy(&frame.payload).into_owned(),
                         ))
-                        .await
+                        .await;
+                        routing.send_replace(false);
+                        delivered
                     }
                     OpCode::Binary => {
-                        inbound(celld::js::WsIn::Binary(frame.payload.to_vec())).await
+                        routing.send_replace(true);
+                        let delivered =
+                            inbound(celld::js::WsIn::Binary(frame.payload.to_vec())).await;
+                        routing.send_replace(false);
+                        delivered
                     }
                     OpCode::Close => {
                         let (code, reason) = websocket_close_details(&frame.payload);
@@ -877,12 +925,68 @@ where
         // `recv` and the stop signal are both cancel-safe, and the write runs in
         // the branch body, so no write is ever cancelled either.
         let write = async {
+            // Set when the handoff's close frame is on the socket: the time
+            // until which the read continues.
+            let mut lingering: Option<tokio::time::Instant> = None;
+            // Set when the linger ended and the read was told to stop.
+            let mut ending = false;
+            let handoff_closed = || {
+                Some(PumpClose {
+                    state: (1006, String::new(), false),
+                    initiator: CloseInitiator::Handoff,
+                })
+            };
             loop {
+                let linger_until = lingering.unwrap_or_else(tokio::time::Instant::now);
                 celld::asyncrt::select_biased! {
                     "a stop signal that ties an outbound frame prevents one more socket write";
                     _ = &mut stopped => return None,
+                    request = async {
+                        match orderly_signal.as_mut() {
+                            Some(signal) => signal.await.ok(),
+                            None => None,
+                        }
+                    }, if orderly_signal.is_some() => {
+                        orderly_signal = None;
+                        // The registry dropped the sender: the socket was
+                        // unregistered, and its close arrives another way.
+                        let Some((code, reason)) = request else { continue };
+                        let written = writer
+                            .lock()
+                            .await
+                            .write_frame(fastwebsockets::Frame::close(code, reason.as_bytes()))
+                            .await
+                            .is_ok();
+                        *handoff_close.lock().expect("handoff close slot") = Some((code, reason));
+                        if !written {
+                            return handoff_closed();
+                        }
+                        lingering = Some(tokio::time::Instant::now() + linger);
+                    }
+                    _ = tokio::time::sleep_until(linger_until), if lingering.is_some() && !ending => {
+                        // The client did not answer in time. Stop the read
+                        // between two frames; a frame in routing completes.
+                        stop_reading.store(true, std::sync::atomic::Ordering::Release);
+                        ending = true;
+                    }
+                    _ = async {
+                        // The guard `wait_for` returns must not outlive
+                        // this future: it is not `Send`.
+                        let _ = routing_seen.wait_for(|routing| !*routing).await;
+                    }, if ending => {
+                        return handoff_closed();
+                    }
                     output = outputs.recv() => {
                         let output = output?;
+                        if lingering.is_some() {
+                            // Nothing may follow the close frame. A second
+                            // close is the handoff's cut at the end of the
+                            // request grace: the wait is over.
+                            if matches!(output, celld::js::WsOut::Close(_, _)) {
+                                return handoff_closed();
+                            }
+                            continue;
+                        }
                         let closed = match &output {
                             celld::js::WsOut::Close(code, reason) => Some(PumpClose {
                                 state: if outbound_close_is_clean {
@@ -917,6 +1021,16 @@ where
             }
         }
     }
+    // However the pump ended after the handoff's close frame (the client's
+    // own close, the end of the stream, or the linger), the handoff closed
+    // this socket. The caller must not echo, and must not run a close
+    // handler on a cell that is leaving.
+    if let Some((code, reason)) = handoff_close.lock().expect("handoff close slot").take() {
+        close = PumpClose {
+            state: (code, reason, false),
+            initiator: CloseInitiator::Handoff,
+        };
+    }
     (close, writer)
 }
 
@@ -937,7 +1051,7 @@ async fn worker_websocket_task<S>(
     let inbound = worker.inbound();
     let (outbound, mut outputs) = mpsc::unbounded_channel();
     celld::js::ws_register(id, outbound);
-    let (close, writer) = pump_cell_socket(socket, &mut outputs, true, move |data| {
+    let (close, writer) = pump_cell_socket(socket, &mut outputs, true, None, move |data| {
         let inbound = inbound.clone();
         async move {
             inbound
@@ -966,6 +1080,10 @@ pub(super) async fn websocket_task<S>(
     let route = SocketRoute::of(&target);
     let (outbound, mut outputs) = mpsc::unbounded_channel();
     celld::js::ws_register(target.id, outbound);
+    let orderly = OrderlyClose {
+        signal: celld::js::ws_register_drain(target.id),
+        linger: celld::env_vars::websocket_close_linger(),
+    };
     // A close the cell sends does not become the close state here: the echo
     // below decides what the peer observes, so the pump must not claim the
     // close was clean.
@@ -973,11 +1091,28 @@ pub(super) async fn websocket_task<S>(
         let app = &app;
         let route = &route;
         let id = target.id;
-        pump_cell_socket(socket, &mut outputs, false, move |data| {
+        pump_cell_socket(socket, &mut outputs, false, Some(orderly), move |data| {
             dispatch_ws_message(app, route, id, data)
         })
         .await
     };
+    if close.initiator == CloseInitiator::Handoff {
+        // The cell is leaving this node. Every frame the pump read is with
+        // the core as running work by now, so the cell cannot leave before
+        // those handlers and their writes are done. No close handler runs
+        // here: the successor starts without this socket, as it did when
+        // the handoff cut the socket.
+        tracing::debug!(
+            scope = %target.scope,
+            websocket = target.id,
+            code = close.state.0,
+            "WebSocket closed in order for a handoff"
+        );
+        drop(writer);
+        app.websocket_closed(route.cell().to_string(), target.id);
+        celld::js::ws_unregister(target.id);
+        return;
+    }
     if let Err(error) = dispatch_ws_closed(
         &app,
         &route,
