@@ -40,7 +40,7 @@ ctr = "0.9"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart"] }
-base64 = "0.22"
+base64 = "0.23"
 bytes = "1"
 celld-logic = { path = "crates/logic" }
 celld-ltx = { path = "crates/ltx" }
