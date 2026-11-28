@@ -729,7 +729,7 @@ async fn send_peer_abort(
         celld::js::request_id_string(request)
     );
     let request = auth.sign(
-        http.post(format!("http://{addr}{path}")),
+        http.post(celld::mesh::url(&node, &addr, &path)),
         "POST",
         &path,
         &[],

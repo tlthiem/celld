@@ -367,16 +367,18 @@ async fn diagnose_checks(
     if peers.is_empty() {
         return Ok(());
     }
-    let http = reqwest::Client::builder()
+    // Fork: probe a node through its TLS peer listener when its lease
+    // publishes one, with the certificate checks a fleet node applies.
+    let key = crate::peer_auth::load_existing(bucket).await?;
+    crate::mesh::enable_tls_dialing();
+    crate::mesh::install_fleet_key(&key);
+    let http = crate::mesh::peer_client_builder()
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("build peer diagnostic client")?;
-    let auth = crate::peer_auth::PeerAuth::new(
-        crate::peer_auth::load_existing(bucket).await?,
-        "diagnostic",
-    )?;
+    let auth = crate::peer_auth::PeerAuth::new(key, "diagnostic")?;
     let mut failures = 0_usize;
     let mut expired = 0_usize;
     for peer in peers {
@@ -401,37 +403,103 @@ async fn diagnose_checks(
                 continue;
             }
         };
-        let advertise = match crate::startup::parse_advertise(&node.addr) {
-            Ok(advertise) => advertise,
-            Err(error) => {
-                failures += 1;
-                out.row(&Check::fail(
-                    format!("peer {peer}"),
-                    format!("malformed advertise address {:?}: {error}", node.addr),
-                ))?;
-                continue;
-            }
-        };
-        if advertise.is_public_ip() && !unsafe_public_advertise {
+        node.observe_transport();
+        let region = node.region.as_deref().unwrap_or("none");
+        let tls = crate::mesh::route(&node.node);
+        if node.peer_addr.is_some() && tls.is_none() {
             failures += 1;
             out.row(&Check::fail(
                 format!("peer {peer}"),
                 format!(
-                    "unsafe public advertise address {}; use a private overlay or \
-                     --unsafe-public-advertise",
-                    node.addr
+                    "malformed peer listener in the lease: peer_addr={:?} peer_cert_sha256={:?}",
+                    node.peer_addr, node.peer_cert_sha256
                 ),
             ))?;
             continue;
         }
+        let Some(tls) = tls else {
+            // The plain internal address: the private-network rules apply.
+            let advertise = match crate::startup::parse_advertise(&node.addr) {
+                Ok(advertise) => advertise,
+                Err(error) => {
+                    failures += 1;
+                    out.row(&Check::fail(
+                        format!("peer {peer}"),
+                        format!("malformed advertise address {:?}: {error}", node.addr),
+                    ))?;
+                    continue;
+                }
+            };
+            if advertise.is_public_ip() && !unsafe_public_advertise {
+                failures += 1;
+                out.row(&Check::fail(
+                    format!("peer {peer}"),
+                    format!(
+                        "unsafe public advertise address {}; use a private overlay or \
+                         --unsafe-public-advertise",
+                        node.addr
+                    ),
+                ))?;
+                continue;
+            }
+            if let Err(error) = crate::peer_probe::probe(&http, &node, &auth).await {
+                failures += 1;
+                out.row(&Check::fail(
+                    format!("peer {peer} at {}", node.addr),
+                    format!("transport=plain region={region} unreachable: {error}"),
+                ))?;
+                continue;
+            }
+            out.row(&peer_ok(&node, &node.addr, format!("transport=plain region={region}")))?;
+            continue;
+        };
         if let Err(error) = crate::peer_probe::probe(&http, &node, &auth).await {
             failures += 1;
             out.row(&Check::fail(
-                format!("peer {peer} at {}", node.addr),
-                format!("{error}"),
+                format!("peer {peer} at {}", tls.peer_addr),
+                // The whole chain: a refused certificate is a source of the
+                // connect error, and it is the line the operator needs.
+                format!("transport=tls region={region} unreachable: {error:#}"),
             ))?;
             continue;
         }
+        let presented = tls.presented().unwrap_or_default();
+        if presented != tls.cert_sha256 {
+            // The node writes its own lease, so a live lease that pins
+            // another key was changed by someone else, or the address
+            // leads to another process of this node id.
+            failures += 1;
+            out.row(&Check::fail(
+                format!("peer {peer} at {}", tls.peer_addr),
+                format!(
+                    "transport=tls region={region} fingerprint=mismatch: the lease pins {} \
+                     and the node presented {presented}",
+                    tls.cert_sha256
+                ),
+            ))?;
+            continue;
+        }
+        out.row(&peer_ok(
+            &node,
+            &tls.peer_addr,
+            format!("transport=tls fingerprint=match region={region}"),
+        ))?;
+    }
+    if expired > 0 {
+        out.row(&Check::ok(
+            "fleet",
+            format!("skipped {expired} expired node lease(s)"),
+        ))?;
+    }
+    if failures > 0 {
+        bail!("fleet diagnostics failed for {failures} peer(s)");
+    }
+    Ok(())
+}
+
+/// The line for a node that answered its signed probe.
+fn peer_ok(node: &NodeLeaseWire, address: &str, transport: String) -> Check {
+    {
         let load_age_ms = if node.load.sampled_ms == 0 {
             "unknown".to_string()
         } else {
@@ -459,10 +527,10 @@ async fn diagnose_checks(
             .load
             .owned_cells
             .map_or_else(|| "unknown".to_string(), |cells| cells.to_string());
-        out.row(&Check::ok(
-            format!("peer {} at {}", node.node, node.addr),
+        Check::ok(
+            format!("peer {} at {address}", node.node),
             format!(
-                "(signed direct probe) protocol={} owned_cells={} resident_cells={} \
+                "(signed direct probe) {transport} protocol={} owned_cells={} resident_cells={} \
                  websockets={} rss_bytes={} in_use_bytes={} cpu_percent={:.2} fds={}/{} \
                  pressured={} shed_cells={} restoring={} load_age_ms={}",
                 node.peer_protocol,
@@ -479,18 +547,8 @@ async fn diagnose_checks(
                 node.load.restoring,
                 load_age_ms,
             ),
-        ))?;
+        )
     }
-    if expired > 0 {
-        out.row(&Check::ok(
-            "fleet",
-            format!("skipped {expired} expired node lease(s)"),
-        ))?;
-    }
-    if failures > 0 {
-        bail!("fleet diagnostics failed for {failures} peer(s)");
-    }
-    Ok(())
 }
 
 pub(crate) async fn live_node_lease(

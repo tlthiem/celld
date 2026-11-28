@@ -128,7 +128,7 @@ pub(crate) async fn probe(
     let challenge = random_challenge();
     let path = "/peer/probe";
     let request = auth.sign(
-        client.get(format!("http://{}{path}", node.addr)),
+        client.get(crate::mesh::url(&node.node, &node.addr, path)),
         "GET",
         path,
         &[],

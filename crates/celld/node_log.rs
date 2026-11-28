@@ -2472,7 +2472,7 @@ struct SignedPeerTransport {
 impl SignedPeerTransport {
     fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: crate::mesh::peer_client_builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .tcp_nodelay(true)
                 .build()
@@ -2494,7 +2494,7 @@ impl LogTransport for SignedPeerTransport {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut builder = self.http.post(format!("http://{addr}{path}"));
+            let mut builder = self.http.post(crate::mesh::url(node, addr, path));
             if let Some(deadline) = deadline {
                 builder = builder.timeout(deadline);
             }
@@ -2527,12 +2527,12 @@ impl LogTransport for SignedPeerTransport {
             // peer HMAC, the 101 by the response validation — and the
             // upgraded byte channel inherits that establishment, which is
             // the same trust shape as every other authenticated connection.
-            let client = reqwest::Client::builder()
+            let client = crate::mesh::peer_client_builder()
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
                 .build()?;
             let builder = client
-                .post(format!("http://{addr}{path}"))
+                .post(crate::mesh::url(node, addr, path))
                 .header(hyper::header::CONNECTION, "upgrade")
                 .header(hyper::header::UPGRADE, "celld-log-stream");
             let request = self.auth.sign(builder, "POST", path, &[], node)?;

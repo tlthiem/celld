@@ -71,13 +71,15 @@ impl Reachable {
         name: Option<&str>,
     ) -> anyhow::Result<Self> {
         let bucket = crate::fleet::bucket_client(fleet.bucket, fleet.endpoint, fleet.region)?;
+        // Fork: an operator command reaches a node through its TLS peer
+        // listener when the lease publishes one.
+        crate::mesh::enable_tls_dialing();
         let nodes = live_nodes(&bucket, fleet.unsafe_public_advertise, subject.source).await?;
         // The same secret and the same source shape `celld diagnose` uses.
-        let auth = crate::peer_auth::PeerAuth::new(
-            crate::peer_auth::load_existing(&bucket).await?,
-            subject.source,
-        )?;
-        let http = reqwest::Client::builder()
+        let key = crate::peer_auth::load_existing(&bucket).await?;
+        crate::mesh::install_fleet_key(&key);
+        let auth = crate::peer_auth::PeerAuth::new(key, subject.source)?;
+        let http = crate::mesh::peer_client_builder()
             .connect_timeout(Duration::from_secs(5))
             // A migration on a large table is not a diagnostic ping, so this
             // budget is the handler budget's order rather than the probe's.
@@ -103,8 +105,8 @@ impl Reachable {
             entrances: nodes
                 .into_iter()
                 .map(|(node, addr)| Entrance {
+                    url: crate::mesh::url(&node, &addr, &path),
                     node,
-                    url: format!("http://{addr}{path}"),
                     path: path.clone(),
                 })
                 .collect(),
@@ -212,6 +214,13 @@ async fn live_nodes(
                 continue;
             }
         };
+        lease.observe_transport();
+        // A TLS route is safe on a public address; only the plain internal
+        // address needs the private-network rule below.
+        if crate::mesh::route(node).is_some() {
+            reachable.push((node.clone(), lease.addr.clone()));
+            continue;
+        }
         let advertise = match crate::startup::parse_advertise(&lease.addr) {
             Ok(advertise) => advertise,
             Err(error) => {

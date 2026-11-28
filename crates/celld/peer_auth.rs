@@ -247,6 +247,61 @@ impl PeerAuth {
         Ok(())
     }
 
+    /// Fork: authenticate a request from its head alone, before any body
+    /// byte is read.
+    ///
+    /// The signature covers the body hash the sender claims, so a valid
+    /// signature proves the sender holds the fleet secret whatever the body
+    /// turns out to be. The peer listener calls this first and reads a body
+    /// only for a sender that passed, so input from a stranger is bounded by
+    /// the request head. The route's own [`Self::verify`] still runs
+    /// afterward: it checks the body against the claimed hash, the target
+    /// node, and the replay cache.
+    pub fn authenticate_head(
+        &self,
+        method: &axum::http::Method,
+        path_and_query: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<(), VerifyError> {
+        match header(headers, RESPONSE_VERSION_HEADER) {
+            Some(PROTOCOL_VERSION_TEXT) => {}
+            Some(_) => return Err(VerifyError::IncompatibleVersion),
+            None => return Err(VerifyError::Unauthorized),
+        }
+        let source = header(headers, HEADER_SOURCE).ok_or(VerifyError::Unauthorized)?;
+        let target = header(headers, HEADER_TARGET).ok_or(VerifyError::Unauthorized)?;
+        if crate::machine::validate_node_name(source).is_err()
+            || crate::machine::validate_node_name(target).is_err()
+        {
+            return Err(VerifyError::Unauthorized);
+        }
+        let timestamp = header(headers, HEADER_TIMESTAMP)
+            .and_then(|value| value.parse::<u64>().ok())
+            .ok_or(VerifyError::Unauthorized)?;
+        let now = now_ms().map_err(|_| VerifyError::Unauthorized)?;
+        if !celld_logic::peer::within_clock_window(now, timestamp, CLOCK_WINDOW_MS) {
+            return Err(VerifyError::Unauthorized);
+        }
+        let nonce = header(headers, HEADER_NONCE).ok_or(VerifyError::Unauthorized)?;
+        decode_hex::<16>(nonce).map_err(|_| VerifyError::Unauthorized)?;
+        let body_hash = header(headers, HEADER_BODY_SHA256).ok_or(VerifyError::Unauthorized)?;
+        decode_hex::<32>(body_hash).map_err(|_| VerifyError::Unauthorized)?;
+        let signature = header(headers, HEADER_SIGNATURE)
+            .and_then(|value| decode_hex::<32>(value).ok())
+            .ok_or(VerifyError::Unauthorized)?;
+        self.mac(&CanonicalRequest {
+            method: method.as_str(),
+            path_and_query,
+            body_hash,
+            source,
+            target,
+            timestamp,
+            nonce,
+        })
+        .verify_slice(&signature)
+        .map_err(|_| VerifyError::Unauthorized)
+    }
+
     fn signature(&self, request: &CanonicalRequest<'_>) -> String {
         encode_hex(&self.mac(request).finalize().into_bytes())
     }

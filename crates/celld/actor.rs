@@ -2221,7 +2221,7 @@ async fn request_peer_handoff(
     let path = "/peer/handoff";
     let body = serde_json::to_vec(request)?;
     let outbound = auth.sign(
-        http.post(format!("http://{}{path}", peer.addr)),
+        http.post(crate::mesh::url(&peer.node, &peer.addr, path)),
         "POST",
         path,
         &body,

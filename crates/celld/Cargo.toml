@@ -64,6 +64,7 @@ crc.workspace = true
 dsa.workspace = true
 x25519-dalek.workspace = true
 rand.workspace = true
+rcgen.workspace = true
 regex.workspace = true
 reqwest = { workspace = true, features = ["rustls-tls", "stream", "json"] }
 rusqlite = { workspace = true, features = ["backup", "bundled", "hooks", "serialize"] }
