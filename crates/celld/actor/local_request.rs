@@ -97,7 +97,10 @@ impl LocalRequest<'_> {
                 // The activity owns the request used by the gate. Accepting
                 // another request here could acknowledge a different write or
                 // release this cell while its answer still waits for proof.
-                let gated = self.app.gate_output(self.activity.request, ticket).await;
+                let gated = self
+                    .app
+                    .gate_output(self.activity.request, &self.activity.cell, ticket)
+                    .await;
                 self.activity.gate_finished(gated.is_ok());
                 match gated {
                     Ok(()) => result.map_err(LocalRequestFailure::Handler),

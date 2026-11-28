@@ -51,6 +51,29 @@ pub fn validate_websocket_close_linger() -> anyhow::Result<u64> {
     Ok(linger.min(shutdown_request_grace_ms()?))
 }
 
+/// Fork: how long a Worker request may wait with no operation of its own
+/// outstanding, `CELLD_HANDLER_IDLE_MS`. The default is the operation
+/// deadline. `None` (the value 0) leaves only `CELLD_HANDLER_BUDGET_S`.
+///
+/// A driver reads this for each request, so the value is parsed once. A value
+/// that does not parse falls back to the default here; startup has already
+/// refused it through `validate_handler_idle`.
+pub fn handler_idle() -> Option<std::time::Duration> {
+    static IDLE: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *IDLE.get_or_init(|| {
+        let idle = validate_handler_idle().unwrap_or(15_000);
+        (idle != 0).then(|| std::time::Duration::from_millis(idle))
+    })
+}
+
+/// Parse `CELLD_HANDLER_IDLE_MS`, so that startup refuses a bad value.
+pub fn validate_handler_idle() -> anyhow::Result<u64> {
+    with_default(
+        "CELLD_HANDLER_IDLE_MS",
+        crate::actor::operation_deadline_ms()?,
+    )
+}
+
 /// The quiesce window of a generation swap. Zero keeps a busy cell quiescing
 /// until `CELLD_DEPLOY_MAX_AGE_S`.
 pub fn deploy_quiesce_ms() -> anyhow::Result<u64> {
@@ -322,6 +345,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_ASSET_CACHE_BYTES",
         "CELLD_DEPLOY_MAX_AGE_S",
         "CELLD_DEPLOY_QUIESCE_MS",
+        "CELLD_HANDLER_IDLE_MS",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",

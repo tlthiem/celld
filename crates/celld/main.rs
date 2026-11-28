@@ -464,8 +464,10 @@ struct RemoteRouteRetry {
     dispatcher: celld_logic::routing::Dispatcher,
     generation: Option<(String, u64)>,
     blocked: bool,
+    started_ms: u64,
     deadline_ms: u64,
     next_wait_ms: u64,
+    reported_slow: bool,
 }
 
 impl RemoteRouteRetry {
@@ -477,9 +479,43 @@ impl RemoteRouteRetry {
             dispatcher: celld_logic::routing::Dispatcher::default(),
             generation: None,
             blocked: false,
+            started_ms: celld::asyncrt::mono_ms(),
             deadline_ms: celld::asyncrt::mono_ms().saturating_add(operation_deadline_ms),
             next_wait_ms: Self::INITIAL_WAIT_MS,
+            reported_slow: false,
         }
+    }
+
+    /// Fork: the waits between attempts log nothing: a route that still
+    /// names a peer which refused this generation is resolved again after a
+    /// backoff, silently, until the operation deadline, and so is a placement
+    /// candidate that refuses. Name the wait once when the call has spent
+    /// more than a second in them.
+    fn report_slow(&mut self, scope: &str, why: &'static str) {
+        let waited_ms = celld::asyncrt::mono_ms().saturating_sub(self.started_ms);
+        if self.reported_slow || waited_ms < celld::waits::SLOW.as_millis() as u64 {
+            return;
+        }
+        self.reported_slow = true;
+        celld::waits::count(&celld::waits::OWNER_WAIT_SLOW);
+        let (node, epoch) = self
+            .generation
+            .as_ref()
+            .map_or(("", 0), |(node, epoch)| (node.as_str(), *epoch));
+        tracing::warn!(
+            event = "remote_owner_wait_slow",
+            %scope,
+            node,
+            epoch,
+            why,
+            waited_ms,
+            deadline_in_ms = self.deadline_ms.saturating_sub(celld::asyncrt::mono_ms()),
+            "a forwarded call has waited more than a second for an owner it can reach"
+        );
+    }
+
+    fn expired(&self) -> bool {
+        celld::asyncrt::mono_ms() >= self.deadline_ms
     }
 
     /// Return true when this route is known not to be usable yet.
@@ -1183,6 +1219,7 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                 } else {
                     cancel.as_mut()
                 };
+                dispatcher.report_slow(scope, "the owner record names a peer that refused the call");
                 match dispatcher.wait(cancel).await {
                     RemoteRetryOutcome::Ready => {
                         dispatcher.invalidate(&app, scope).await;
@@ -1403,6 +1440,12 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             .chain()
                             .any(|cause| cause.downcast_ref::<StalePeerRoute>().is_some());
                     if capacity_refused {
+                        // Fork: the operation deadline ends this loop too,
+                        // and it is named while it waits. It had no bound.
+                        dispatcher.report_slow(scope, "placement candidates refuse the cell");
+                        if dispatcher.expired() {
+                            break Err(error);
+                        }
                         app.invalidate_remote(scope.clone(), node, epoch).await;
                         // Pace this unbounded retry. Each attempt now costs a
                         // fresh tunnel connection, and a tight loop against a
@@ -1482,6 +1525,8 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 } => (node, addr, epoch, peer_protocol),
             };
             if dispatcher.observe(&node, epoch) {
+                dispatcher
+                    .report_slow(&scope, "the owner record names a peer that refused the call");
                 match dispatcher.wait(None).await {
                     RemoteRetryOutcome::Ready => {
                         dispatcher.invalidate(&app, &scope).await;
@@ -1575,7 +1620,26 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     "remote RPC failed with {}",
                     response.status()
                 );
-                let body = match response.into_body().collect().await {
+                // Fork: the answer's body is a wait too, and it had no name.
+                let collecting = response.into_body().collect();
+                tokio::pin!(collecting);
+                let collected =
+                    match tokio::time::timeout(celld::waits::SLOW, &mut collecting).await {
+                        Ok(collected) => collected,
+                        Err(_) => {
+                            celld::waits::count(&celld::waits::OWNER_SLOW);
+                            tracing::warn!(
+                                event = "peer_answer_slow",
+                                peer = %node,
+                                kind = "rpc",
+                                %scope,
+                                phase = "body",
+                                "a forwarded call has waited more than a second for the body of the owner's answer"
+                            );
+                            collecting.await
+                        }
+                    };
+                let body = match collected {
                     Ok(body) => body.to_bytes(),
                     // The owner was lost while it answered. The answer of a
                     // read is asked for again.
@@ -2948,6 +3012,41 @@ fn drain_response(outcome: &'static str) -> HttpReply {
     reply
 }
 
+/// Fork: the last line of defense against a silent wait. Every wait that
+/// celld itself puts a request in has its own warning after one second. A
+/// request that is still unanswered after the operation deadline is named
+/// here whatever holds it, the application's own code included, so that a
+/// client that gives up never leaves `http_connection_failures` as the only
+/// line. One line for each such request, while it still waits.
+async fn named_when_slow<F: std::future::Future>(
+    what: String,
+    after: std::time::Duration,
+    serving: F,
+) -> F::Output {
+    tokio::pin!(serving);
+    match tokio::time::timeout(after, &mut serving).await {
+        Ok(reply) => reply,
+        Err(_) => {
+            celld::waits::count(&celld::waits::PUBLIC_SLOW);
+            let started = Instant::now();
+            tracing::warn!(
+                event = "public_request_slow",
+                request = %what,
+                waited_ms = after.as_millis() as u64,
+                "a public request has no response head after the operation deadline"
+            );
+            let reply = serving.await;
+            tracing::warn!(
+                event = "public_request_ended",
+                request = %what,
+                waited_ms = (after + started.elapsed()).as_millis() as u64,
+                "the slow public request was answered"
+            );
+            reply
+        }
+    }
+}
+
 async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -2983,9 +3082,11 @@ async fn handle_public(
             // slow request held the handoff of every cell on the node.
             let mut cut = app.drain_cut.subscribe();
             let abandoned = connection.clone();
+            let what = format!("{} {path}", request.method());
+            let slow_after = std::time::Duration::from_millis(app.operation_deadline_ms);
             celld::asyncrt::select_biased! {
                 "a finished response wins a tie with the shutdown request grace";
-                reply = handle_ingress(request, app, connection) => reply,
+                reply = named_when_slow(what, slow_after, handle_ingress(request, app, connection)) => reply,
                 _ = cut.wait_for(|cut| *cut) => {
                     abandoned.abort_all();
                     drain_response("cut")

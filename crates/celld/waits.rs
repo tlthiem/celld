@@ -33,6 +33,21 @@ pub static TUNNEL_PROBES: AtomicU64 = AtomicU64::new(0);
 /// Idle tunnels dropped because the probe got no answer.
 pub static TUNNEL_PROBES_FAILED: AtomicU64 = AtomicU64::new(0);
 
+/// Worker requests that waited more than [`SLOW`] with no operation of their
+/// own outstanding: only another request of the isolate could answer them.
+pub static HANDLER_IDLE_SLOW: AtomicU64 = AtomicU64::new(0);
+/// Worker requests failed after `CELLD_HANDLER_IDLE_MS` in that state.
+pub static HANDLER_IDLE_EXPIRED: AtomicU64 = AtomicU64::new(0);
+/// Local answers that waited more than [`SLOW`] at the output gate for the
+/// durability proof of the write they reveal.
+pub static GATE_SLOW: AtomicU64 = AtomicU64::new(0);
+/// Forwarded calls that waited more than [`SLOW`] for a route that a
+/// reachable peer had refused: the owner record still named that peer.
+pub static OWNER_WAIT_SLOW: AtomicU64 = AtomicU64::new(0);
+
+/// Public requests with no response head after the operation deadline.
+pub static PUBLIC_SLOW: AtomicU64 = AtomicU64::new(0);
+
 /// The `waits` object of `/state`.
 pub fn state_json() -> serde_json::Value {
     serde_json::json!({
@@ -44,6 +59,11 @@ pub fn state_json() -> serde_json::Value {
         "tunnels_established": TUNNELS_ESTABLISHED.load(Ordering::Relaxed),
         "tunnel_probes": TUNNEL_PROBES.load(Ordering::Relaxed),
         "tunnel_probes_failed": TUNNEL_PROBES_FAILED.load(Ordering::Relaxed),
+        "handler_idle_over_1s": HANDLER_IDLE_SLOW.load(Ordering::Relaxed),
+        "handler_idle_expired": HANDLER_IDLE_EXPIRED.load(Ordering::Relaxed),
+        "gate_over_1s": GATE_SLOW.load(Ordering::Relaxed),
+        "owner_wait_over_1s": OWNER_WAIT_SLOW.load(Ordering::Relaxed),
+        "public_over_deadline": PUBLIC_SLOW.load(Ordering::Relaxed),
     })
 }
 

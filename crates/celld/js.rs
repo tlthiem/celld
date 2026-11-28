@@ -3718,6 +3718,19 @@ impl InFlight {
         self.context.seal_wait_until();
     }
 
+    /// Fork: a Worker request waited `waited` with no operation of its own
+    /// outstanding. Only another request of the isolate could settle the
+    /// promise it awaits, and none did.
+    pub fn idle_out(&mut self, waited: Duration) {
+        self.fail(anyhow!(
+            "handler waited {} ms on a promise that none of its own operations can settle \
+             (CELLD_HANDLER_IDLE_MS)",
+            waited.as_millis()
+        ));
+        self.background = None;
+        self.context.seal_wait_until();
+    }
+
     /// Whether a nested `WorkerEntrypoint` call is still pending. When no
     /// native operation can resume JavaScript, the call itself must reject;
     /// failing the enclosing event would prevent its caller from catching the
