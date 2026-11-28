@@ -33,9 +33,11 @@ use super::*;
 /// Connections that have not yet proven the fleet secret, in total.
 const UNAUTHENTICATED_CONNECTIONS: usize = 256;
 /// The share of that pool one remote address can hold. A site behind one
-/// address has a handful of nodes, each with a few connections in the
-/// handshake at the same moment.
-const UNAUTHENTICATED_PER_ADDRESS: usize = 32;
+/// address has a handful of nodes, and each opens one connection for every
+/// call that is in flight to a peer, so a burst of calls after a restart
+/// brings a burst of handshakes. A connection that is closed here was never
+/// established, and the dialer sends its call again.
+const UNAUTHENTICATED_PER_ADDRESS: usize = 64;
 /// From accept to the first authenticated request.
 pub(crate) const UNAUTHENTICATED_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 /// The request head limit on this listener. A signed peer request head is
@@ -106,23 +108,71 @@ impl PeerGate {
         tokio::pin!(proven);
         // Register before the check, so a proof between the two is seen.
         proven.as_mut().enable();
-        if !self.authenticated.load(Ordering::SeqCst) {
-            tokio::select! {
-                _ = &mut proven => {}
-                _ = tokio::time::sleep(UNAUTHENTICATED_DEADLINE) => {
-                    if !self.authenticated.load(Ordering::SeqCst) {
-                        return;
-                    }
-                }
-            }
+        if self.authenticated.load(Ordering::SeqCst)
+            || tokio::time::timeout(UNAUTHENTICATED_DEADLINE, proven)
+                .await
+                .is_ok()
+        {
+            std::future::pending::<()>().await;
         }
-        std::future::pending::<()>().await;
     }
 }
 
 impl Drop for PeerGate {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// When the peer listener may accept again after an accept failed. The
+/// listener can face the internet, so a failure can have a cause that a
+/// stranger controls, such as a connection that is reset before the accept or
+/// descriptor exhaustion. The wait is part of the accept future: the loop
+/// that selects over it keeps serving everything else.
+#[derive(Default)]
+pub(crate) struct AcceptPace {
+    retry_at: Option<tokio::time::Instant>,
+    failures: u32,
+}
+
+impl AcceptPace {
+    const FIRST_WAIT: std::time::Duration = std::time::Duration::from_millis(10);
+    const LONGEST_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+    /// Accept on `listener`, after the wait a previous failure asked for.
+    /// Without a listener this never resolves.
+    pub(crate) async fn accept(
+        &self,
+        listener: Option<&tokio::net::TcpListener>,
+    ) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
+        let Some(listener) = listener else {
+            return std::future::pending().await;
+        };
+        if let Some(retry_at) = self.retry_at {
+            tokio::time::sleep_until(retry_at).await;
+        }
+        listener.accept().await
+    }
+
+    /// Record the outcome of one accept.
+    pub(crate) fn settled(&mut self, failed: Option<&std::io::Error>) {
+        let Some(error) = failed else {
+            self.retry_at = None;
+            self.failures = 0;
+            return;
+        };
+        let wait = Self::FIRST_WAIT
+            .saturating_mul(1 << self.failures.min(7))
+            .min(Self::LONGEST_WAIT);
+        if self.failures == 0 {
+            tracing::warn!(
+                event = "peer_accept_failed",
+                %error,
+                "could not accept a peer listener connection; retrying"
+            );
+        }
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = Some(tokio::time::Instant::now() + wait);
     }
 }
 

@@ -1,0 +1,10 @@
+{
+  "name": "fleet-test",
+  "main": "index.js",
+  "compatibility_date": "2026-01-01",
+  "durable_objects": { "bindings": [{ "name": "PROBE", "class_name": "Probe" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "fleet-test", "database_id": "f1ee7000-0000-4000-8000-000000000001" }
+  ]
+}

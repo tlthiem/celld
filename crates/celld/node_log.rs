@@ -4641,29 +4641,25 @@ impl NodeLogManager {
             return false;
         }
         for member in &members {
-            // Fork: a follower in another region answers across a WAN, so
-            // it is no sibling of a follower in this one. Each is judged
-            // against the members of its own locality, and the one outside
-            // against the WAN budget: the local budget would evict every
-            // healthy follower that is 30 ms away.
+            // Fork: a follower in another region answers across a WAN, and
+            // the local budget would evict every healthy follower that is
+            // 30 ms away. It is judged against the WAN budget. The sibling
+            // comparison stays as it is: a slow leader slows every member,
+            // and that must evict nobody.
             let remote = shipper.outside.contains(member);
-            let siblings: Vec<String> = members
-                .iter()
-                .filter(|other| shipper.outside.contains(*other) == remote)
-                .cloned()
-                .collect();
+            let siblings = &members;
             let policy = if remote {
                 &self.remote_policy
             } else {
                 &self.policy
             };
-            if health.verdict(policy, member, &siblings, now)
+            if health.verdict(policy, member, siblings, now)
                 == celld_logic::log_evict::Verdict::Evict
             {
                 // The evidence is a second, idempotent read of the same
                 // ledger at the same instant: the eviction path is rare,
                 // and the decision entry stays the one the DST drives.
-                let (_, detail) = health.verdict_detailed(policy, member, &siblings, now);
+                let (_, detail) = health.verdict_detailed(policy, member, siblings, now);
                 health.evicted(policy, member, now);
                 drop(health);
                 // The evidence, not just the sentence: which rule, and the
@@ -5771,7 +5767,8 @@ impl NodeLogManager {
             event = "durability_spread_waits_for_bucket",
             node_region = crate::mesh::region_name(),
             in_region_peers,
-            "durability spread `region`: no follower outside this region is              available, so writes wait for the bucket"
+            "durability spread `region`: no follower outside this region is \
+             available, so writes wait for the bucket"
         );
     }
 
@@ -5929,7 +5926,8 @@ impl NodeLogManager {
                     warn!(
                         epoch = current.epoch,
                         node_region = crate::mesh::region_name(),
-                        "the log ensemble holds no follower outside this region;                          fleet proofs stop until one joins"
+                        "the log ensemble holds no follower outside this region; \
+                         fleet proofs stop until one joins"
                     );
                 }
                 // Deactivate first: acks fall to the bucket and pacing

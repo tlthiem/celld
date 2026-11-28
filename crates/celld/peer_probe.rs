@@ -138,7 +138,13 @@ pub(crate) async fn probe(
         .header("x-cells-probe-challenge", &challenge)
         .send()
         .await
-        .with_context(|| format!("connect directly to node {} at {}", node.node, node.addr))?;
+        .with_context(|| {
+            // Name the address that was dialed: the TLS peer listener when
+            // the lease publishes one.
+            let dialed = crate::mesh::route(&node.node)
+                .map_or_else(|| node.addr.clone(), |route| route.peer_addr.clone());
+            format!("connect directly to node {} at {dialed}", node.node)
+        })?;
     let status = response.status();
     if !status.is_success() {
         return Err(if status.as_u16() == 401 || status.as_u16() == 403 {

@@ -1,0 +1,516 @@
+// scripts/fleet-test.sh mesh: four nodes in two regions on one machine, with
+// TLS peer listeners, against a local S3 server.
+//
+// Every node publishes an internal address nothing listens on, so a request
+// that crosses nodes can only have used the TLS peer listeners.
+import crypto from "node:crypto";
+import path from "node:path";
+import tls from "node:tls";
+import {
+  base, call, celld, check, defineNode, freezeS3, healthy, internal, nodeLog, nodes, note, now, ownerOf, peerHeaders,
+  peerPort, plainExchange, root, s3get, s3list, s3put, section, signal, sleep, startNode, startS3, state, tlsRequest,
+  until, waitExit, waitHealthy,
+} from "./lib.mjs";
+
+const bin = process.env.CELLD ?? path.join(root, "target/lab/celld");
+const bucket = "fleet";
+const only = new Set((process.env.FLEET_TEST_ONLY ?? "").split(",").filter(Boolean));
+const wanted = (name) => only.size === 0 || only.has(name);
+
+// Nothing listens on the discard port: the plain route of every node is dead.
+const dead = "127.0.0.1:9";
+const env = {
+  CELLD_IDLE_EVICT_S: "3",
+  CELLD_REBALANCE_INTERVAL_MS: "1000",
+  CELLD_READY_FLEET_GATE_MS: "20000",
+};
+const common = { bin, bucket, peer: true, advertise: dead };
+const a1 = defineNode("node-a1", 0, { ...common, region: "lon", env: { ...env, CELLD_DURABILITY_SPREAD: "region" } });
+// a2 keeps the default (auto): the control for the bucket-wait check.
+const a2 = defineNode("node-a2", 1, { ...common, region: "lon", env });
+const b1 = defineNode("node-b1", 2, { ...common, region: "waw", env: { ...env, CELLD_DURABILITY_SPREAD: "region" } });
+const b2 = defineNode("node-b2", 3, { ...common, region: "waw", env: { ...env, CELLD_DURABILITY_SPREAD: "region" } });
+const all = [a1, a2, b1, b2];
+const regionOf = (name) => nodes.get(name)?.region;
+
+let serial = 0;
+const fresh = (prefix) => `${prefix}-${process.pid}-${serial++}`;
+const put = (node, cell, id, timeoutMs) => call(node, `/cell/${cell}/put?id=${id}`, timeoutMs);
+const read = (node, cell, timeoutMs) => call(node, `/cell/${cell}`, timeoutMs);
+
+/** Write once to a new cell through `node` and return { name, cell }. */
+async function createCell(node, prefix) {
+  const name = fresh(prefix);
+  const response = await put(node, name, "first");
+  if (response.status !== 200) throw new Error(`create ${name} on ${node.name}: ${response.status} ${response.text}`);
+  return { name, cell: response.json.cell };
+}
+const owners = async (cells) => Promise.all(cells.map((cell) => ownerOf(bucket, cell.cell)));
+const spread = async (node) => (await state(node)).mesh.durability_spread;
+
+export async function run() {
+  section("start: S3, deploy, four nodes (lon: a1 a2, waw: b1 b2)");
+  await startS3([bucket, "fleet-pin", "fleet-other"]);
+  const deployed = celld(bin, ["deploy", ".", "--bucket", `s3://${bucket}`], path.join(root, "scripts/fleet-test/worker"));
+  check("deploy the Worker (Durable Object + D1)", deployed.code === 0, deployed.out.trim().split("\n").at(-1));
+  for (const node of all) startNode(node);
+  for (const node of all) await waitHealthy(node);
+  check("four nodes healthy", true);
+
+  if (wanted("tls")) await tlsRouting();
+  if (wanted("hostile")) await hostileClients();
+  if (wanted("certs")) await certificateChecks();
+  if (wanted("balance")) await balancing();
+  if (wanted("drain")) await drain();
+  if (wanted("spread")) await spreadWaits();
+  if (wanted("loss")) await regionLoss();
+}
+
+// ── Requests cross nodes over TLS ──────────────────────────────────────────
+
+async function tlsRouting() {
+  section("requests cross nodes over the TLS peer listeners");
+  const lease = JSON.parse(await s3get(bucket, "nodes/node-a1.json"));
+  check(
+    "the lease publishes region, peer address and key fingerprint",
+    lease.region === "lon" && lease.peer_addr === `127.0.0.1:${peerPort(a1)}` && /^[0-9a-f]{64}$/.test(lease.peer_spki_sha256),
+    `region=${lease.region} peer_addr=${lease.peer_addr} peer_spki_sha256=${lease.peer_spki_sha256}`,
+  );
+  check("the lease keeps the plain internal address in addr", lease.addr === dead, lease.addr);
+
+  const cells = [];
+  for (let index = 0; index < 8; index++) cells.push(await createCell(all[index % 4], "tls"));
+  let crossed = 0;
+  for (const cell of cells) {
+    for (const node of all) {
+      const response = await read(node, cell.name);
+      if (response.status !== 200 || !response.json.ids.includes("first")) {
+        check(`read ${cell.name} through ${node.name}`, false, `${response.status} ${response.text}`);
+      }
+      crossed++;
+    }
+  }
+  check("every cell answers through every node (3 of 4 reads are forwarded)", true, `${crossed} reads`);
+  const d1 = await call(b2, "/d1/put?id=tls");
+  const d1read = await call(a1, "/d1");
+  check("D1 write through b2, read through a1", d1.status === 200 && d1read.json?.ids.includes("tls"), `${d1.status} ${d1read.text}`);
+
+  // A body far above the 64 KiB head limit of the peer listener: the
+  // request is forwarded b1 -> a1 inside a tunnel, and a1 sends the row to
+  // its followers in one signed append.
+  const big = await createCell(a1, "big");
+  const megabyte = "x".repeat(1024 * 1024);
+  const stored = await call(b1, `/cell/${big.name}/blob`, 30_000, megabyte);
+  const size = await call(b2, `/cell/${big.name}/blob-size`);
+  check("a 1 MiB write crosses the peer listeners and reads back", stored.status === 200 && size.json?.bytes === megabyte.length, `${stored.status} ${stored.text.slice(0, 80)}; ${size.text}`);
+
+  const mesh = (await state(a1)).mesh;
+  check(
+    "/state reports region, the peer listener and TLS to the three peers",
+    mesh.region === "lon" && mesh.peer_listener?.spki_sha256 === lease.peer_spki_sha256 &&
+      mesh.tls_peers.filter((peer) => peer.node !== "node-a1" && peer.transport === "tls").length === 3,
+    JSON.stringify(mesh.tls_peers.map((peer) => `${peer.node}:${peer.transport}`)),
+  );
+  const diagnose = celld(bin, ["diagnose", "--bucket", `s3://${bucket}`, "--read-only"]);
+  const lines = diagnose.out.split("\n").filter((line) => line.includes("peer node-"));
+  check(
+    "celld diagnose: four nodes, transport=tls fingerprint=match reachable=yes, with regions",
+    diagnose.code === 0 && lines.length === 4 &&
+      lines.every((line) => line.includes("transport=tls fingerprint=match reachable=yes")) &&
+      lines.filter((line) => line.includes("region=lon")).length === 2 && lines.filter((line) => line.includes("region=waw")).length === 2,
+    `exit ${diagnose.code}`,
+  );
+  note(lines[0]?.slice(0, 150) ?? diagnose.out.slice(-300));
+}
+
+// ── A stranger on the peer port ────────────────────────────────────────────
+
+async function hostileClients() {
+  section("the peer port against clients without the fleet secret");
+  const port = peerPort(a1);
+  const before = (await state(a1)).mesh.peer_tls;
+
+  const plain = await plainExchange(port, "GET /state HTTP/1.1\r\nHost: x\r\n\r\n");
+  check("plain HTTP gets no HTTP response", !plain.toString("latin1").includes("HTTP/1."), `${plain.length} bytes back`);
+
+  const tls12 = await tlsRequest(port, "GET", "/peer/probe", {}, undefined, { maxVersion: "TLSv1.2" });
+  check("a TLS 1.2 client cannot complete the handshake", tls12.status === 0, tls12.error);
+
+  for (const [method, target] of [["GET", "/state"], ["POST", "/shutdown"], ["GET", "/do/x"], ["POST", "/evict/x"], ["POST", "/reload"], ["GET", "/"]]) {
+    const response = await tlsRequest(port, method, target);
+    check(`TLS without credentials: ${method} ${target} is not on the listener (404)`, response.status === 404, `${response.status} ${response.body}`);
+  }
+  for (const target of ["/peer/probe", "/peer/handoff", "/peer/log/append", "/peer/tunnel", "/runtime/__d1:x"]) {
+    const response = await tlsRequest(port, "POST", target, { "content-length": "1048576" }, Buffer.alloc(1024 * 1024));
+    check(`TLS without credentials: POST ${target} with a 1 MiB body is refused (401)`, response.status === 401 && response.headers.connection === "close", `${response.status} ${response.error ?? ""}`);
+  }
+
+  const key = JSON.parse(await s3get(bucket, "fleet/peer-auth.json")).key;
+  const challenge = { "x-cells-probe-challenge": crypto.randomBytes(32).toString("hex") };
+  const probe = { method: "GET", pathAndQuery: "/peer/probe", target: "node-a1" };
+  const signed = peerHeaders(key, probe);
+  const good = await tlsRequest(port, "GET", "/peer/probe", { ...signed, ...challenge });
+  check("positive control: a request signed with the fleet secret is served (200)", good.status === 200, `${good.status} ${good.body.slice(0, 80)}`);
+  const replay = await tlsRequest(port, "GET", "/peer/probe", { ...signed, ...challenge });
+  check("the same signed request again is a replay (409)", replay.status === 409, `${replay.status} ${replay.body}`);
+  const wrongKey = await tlsRequest(port, "GET", "/peer/probe", { ...peerHeaders(crypto.randomBytes(32).toString("hex"), probe), ...challenge });
+  check("a request signed with another secret is refused (401)", wrongKey.status === 401, `${wrongKey.status}`);
+  const old = await tlsRequest(port, "GET", "/peer/probe", { ...peerHeaders(key, { ...probe, timestamp: Date.now() - 60_000 }), ...challenge });
+  check("a signature 60 s old is outside the clock window (401)", old.status === 401, `${old.status}`);
+  const otherTarget = await tlsRequest(port, "GET", "/peer/probe", { ...peerHeaders(key, { ...probe, target: "node-b1" }), ...challenge });
+  check("a request signed for another node is refused (409)", otherTarget.status === 409, `${otherTarget.status} ${otherTarget.body}`);
+  const operator = await tlsRequest(port, "GET", "/state", peerHeaders(key, { method: "GET", pathAndQuery: "/state", target: "node-a1" }));
+  check("even with the fleet secret, /state is not on the listener (404)", operator.status === 404, `${operator.status}`);
+
+  // A client that completes the handshake and then says nothing.
+  const started = now();
+  const silentFor = await new Promise((resolve) => {
+    const socket = tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+    socket.on("close", () => resolve(now() - started));
+    socket.on("error", () => {});
+    setTimeout(() => { socket.destroy(); resolve(-1); }, 20_000);
+  });
+  check("a silent TLS client is disconnected after about 10 s", silentFor >= 8000 && silentFor <= 13_000, `${silentFor} ms`);
+
+  // More unauthenticated connections than one address may hold.
+  const flood = await Promise.all(Array.from({ length: 200 }, () => new Promise((resolve) => {
+    const opened = now();
+    const socket = net_connect(port);
+    socket.on("close", () => resolve(now() - opened));
+    socket.on("error", () => {});
+    setTimeout(() => { socket.destroy(); }, 4000);
+  })));
+  const shedAtOnce = flood.filter((ms) => ms < 1000).length;
+  const after = (await state(a1)).mesh.peer_tls;
+  check(
+    "200 idle connections from one address: all but 64 are closed at once",
+    shedAtOnce >= 130 && shedAtOnce <= 140 && after.connections_shed - before.connections_shed >= 130,
+    `${shedAtOnce} closed within 1 s, connections_shed +${after.connections_shed - before.connections_shed}`,
+  );
+  check("/state counted the refused requests", after.unauthenticated_refused > before.unauthenticated_refused && after.handshakes_failed > before.handshakes_failed, JSON.stringify(after));
+  await sleep(500);
+  const cell = await createCell(b1, "after-flood");
+  const response = await read(a1, cell.name);
+  check("the node is healthy and still serves cross-node requests", (await healthy(a1)) && response.status === 200, `${response.status}`);
+}
+function net_connect(port) {
+  return tls.connect({ host: "127.0.0.1", port, rejectUnauthorized: false });
+}
+
+// ── The certificate against the lease and the fleet secret ─────────────────
+
+async function certificateChecks() {
+  section("the certificate against the lease fingerprint and the fleet secret");
+  const lease = JSON.parse(await s3get(bucket, "nodes/node-a1.json"));
+  const secret = await s3get(bucket, "fleet/peer-auth.json");
+  // A lease that is live for the length of the check, whatever a1 renews.
+  const live = { ...lease, expires_ms: Date.now() + 120_000 };
+
+  // The same fleet secret, and a lease that publishes another key.
+  await s3put("fleet-pin", "fleet/peer-auth.json", secret);
+  await s3put("fleet-pin", "nodes/node-a1.json", JSON.stringify({ ...live, peer_spki_sha256: "0".repeat(64) }));
+  const pin = celld(bin, ["diagnose", "--bucket", "s3://fleet-pin", "--read-only", "--peer", "node-a1"]);
+  check(
+    "a node whose key is not the one in its live lease is refused",
+    pin.code !== 0 && pin.out.includes("fingerprint=mismatch") && pin.out.includes("does not match the fingerprint"),
+    pin.out.split("\n").find((line) => line.includes("node-a1"))?.slice(0, 230),
+  );
+  // Control: the unchanged lease in the same bucket is accepted.
+  await s3put("fleet-pin", "nodes/node-a1.json", JSON.stringify(live));
+  const match = celld(bin, ["diagnose", "--bucket", "s3://fleet-pin", "--read-only", "--peer", "node-a1"]);
+  check("control: the unchanged lease is accepted", match.code === 0 && match.out.includes("fingerprint=match reachable=yes"), `exit ${match.code}`);
+
+  // Another fleet: its own secret, and a copy of a1's lease.
+  await s3put("fleet-other", "fleet/peer-auth.json", JSON.stringify({ version: 1, key: crypto.randomBytes(32).toString("hex") }));
+  await s3put("fleet-other", "nodes/node-a1.json", JSON.stringify(live));
+  const other = celld(bin, ["diagnose", "--bucket", "s3://fleet-other", "--read-only", "--peer", "node-a1"]);
+  check(
+    "a dialer that holds another fleet secret refuses the node (the reverse is the 401 above)",
+    other.code !== 0 && other.out.includes("no fleet proof"),
+    other.out.split("\n").find((line) => line.includes("node-a1"))?.slice(0, 200),
+  );
+
+  // A restart creates a new key. The peers read the lease again.
+  const before = (await state(a2)).mesh.tls_peers.find((peer) => peer.node === "node-b2").peer_spki_sha256;
+  const cell = await createCell(b2, "rotate");
+  signal(b2, "SIGTERM");
+  await waitExit(b2);
+  startNode(b2);
+  await waitHealthy(b2);
+  const rotated = JSON.parse(await s3get(bucket, "nodes/node-b2.json")).peer_spki_sha256;
+  check("a restarted node publishes a new key fingerprint", rotated !== before && /^[0-9a-f]{64}$/.test(rotated), `${before.slice(0, 12)} -> ${rotated.slice(0, 12)}`);
+  const fresh2 = await createCell(b2, "rotate");
+  await until("a2 to reach b2 under its new key", 30, async () => (await read(a2, fresh2.name)).status === 200);
+  const seen = (await state(a2)).mesh.tls_peers.find((peer) => peer.node === "node-b2").peer_spki_sha256;
+  const old = await read(a1, cell.name);
+  check("peers follow the new fingerprint and requests cross again", seen === rotated && old.status === 200 && old.json.ids.includes("first"), `a2 holds ${seen.slice(0, 12)}`);
+}
+
+// ── Balancing stays inside a region ────────────────────────────────────────
+
+async function balancing() {
+  section("balancing stays inside a region");
+  const cells = [];
+  for (let index = 0; index < 48; index++) cells.push(await createCell(a1, "bal"));
+  const first = await owners(cells);
+  // Balancing can already have moved the first of them to a2.
+  check("48 new cells start in the region that received them (lon)", first.every((owner) => regionOf(owner) === "lon"), [...new Set(first)].join(","));
+  // The cells hibernate after CELLD_IDLE_EVICT_S, then balancing may move them.
+  const settled = await until("balancing to move cells from a1 to a2", 120, async () => {
+    const current = await owners(cells);
+    const onA2 = current.filter((owner) => owner === "node-a2").length;
+    return onA2 >= 12 ? current : null;
+  }, 1000);
+  // Let it run on: a fleet-wide balancer would now feed the empty region.
+  await sleep(8000);
+  const final = await owners(cells);
+  const count = (name) => final.filter((owner) => owner === name).length;
+  const totals = Object.fromEntries(await Promise.all(all.map(async (node) => [node.name, (await state(node)).owned_cells])));
+  check(
+    "cells moved from a1 to a2 and none left the region",
+    count("node-a2") >= 12 && count("node-b1") + count("node-b2") === 0 && final.every((owner) => regionOf(owner) === "lon"),
+    `a1=${count("node-a1")} a2=${count("node-a2")} b1=${count("node-b1")} b2=${count("node-b2")}; owned cells per node ${JSON.stringify(totals)}`,
+  );
+  check("the other region had room: it owns far fewer cells", totals["node-b1"] + totals["node-b2"] < totals["node-a1"] + totals["node-a2"] - 20, JSON.stringify(totals));
+  const moved = (await state(a1)).rebalanced;
+  check("a1 counts the moves as balancing", moved >= 12, `rebalanced=${moved}`);
+  for (const cell of [cells[0], cells[47]]) {
+    const response = await read(b1, cell.name);
+    check(`a moved or kept cell still answers with its row (${cell.name})`, response.status === 200 && response.json.ids.includes("first"), `${response.status}`);
+  }
+  void settled;
+}
+
+// ── A drain prefers the same region ────────────────────────────────────────
+
+async function drain() {
+  section("a drain hands cells to the same region first, then to any live peer");
+  const cells = [];
+  for (let index = 0; index < 16; index++) cells.push(await createCell(a1, "drain"));
+  // Keep them resident, so the drain has cells of both kinds.
+  const before = await owners(cells);
+  const mine = cells.filter((_, index) => before[index] === "node-a1");
+  check("a1 owns the new cells", mine.length >= 8, `${mine.length} of 16`);
+  signal(a1, "SIGTERM");
+  const exit = await waitExit(a1, 90);
+  const afterA1 = await owners(mine);
+  check(
+    "after SIGTERM a1, every one of its cells belongs to a2 (same region)",
+    exit.code === 0 && afterA1.every((owner) => owner === "node-a2"),
+    `exit ${JSON.stringify(exit)}; owners ${JSON.stringify(Object.fromEntries([...new Set(afterA1)].map((owner) => [owner, afterA1.filter((o) => o === owner).length])))}`,
+  );
+  const handoffs = nodeLog(a1).split("\n").filter((line) => line.includes("cell_handoff_accepted") && line.includes("successor_region"));
+  const outside = handoffs.filter((line) => /successor_region="?waw/.test(line)).length;
+  check("a1's log: every handoff of the drain went to region lon", handoffs.length > 0 && outside === 0, `${handoffs.length} handoffs, ${outside} to waw`);
+
+  // With a1 gone, a2 is the last node of the region: its drain must leave it.
+  signal(a2, "SIGTERM");
+  const exit2 = await waitExit(a2, 90);
+  const afterA2 = await owners(mine);
+  check(
+    "after SIGTERM a2 (last node of lon), the cells belong to waw nodes",
+    exit2.code === 0 && afterA2.every((owner) => regionOf(owner) === "waw"),
+    JSON.stringify(Object.fromEntries([...new Set(afterA2)].map((owner) => [owner, afterA2.filter((o) => o === owner).length]))),
+  );
+  for (const cell of [mine[0], mine.at(-1)]) {
+    const response = await read(b1, cell.name);
+    check(`${cell.name} answers from waw with its row`, response.status === 200 && response.json.ids.includes("first"), `${response.status}`);
+  }
+  startNode(a1);
+  startNode(a2);
+  await waitHealthy(a1);
+  await waitHealthy(a2);
+  check("a1 and a2 are back", true);
+}
+
+// ── An acknowledgement needs a copy outside the region, or the bucket ─────
+
+/** Cells that `node` owns and holds in memory right now. */
+async function warmCell(node, prefix) {
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const cell = await createCell(node, prefix);
+    if ((await ownerOf(bucket, cell.cell)) === node.name) return cell;
+  }
+  throw new Error(`no cell stays on ${node.name}`);
+}
+
+async function spreadWaits() {
+  section("spread region: an acknowledgement needs a copy outside the region, or the bucket");
+  // A node that started first can hold one follower until the next
+  // maintenance pass (30 s) recruits the second.
+  const ready = await until("a1 to hold a follower in waw and one in lon", 120, async () => {
+    const current = await spread(a1);
+    return current.effective === "region" && current.ensemble.length === 2 && current.ensemble.some((member) => member.region === "waw") ? current : null;
+  });
+  check(
+    "a1 (region lon, spread region): the ensemble holds a follower in waw, and one in lon",
+    ready.ensemble.length === 2 && ready.ensemble.some((member) => member.region === "lon"),
+    JSON.stringify(ready.ensemble),
+  );
+  const auto = await until("a2 (auto) to resolve to region", 60, async () => {
+    const current = await spread(a2);
+    return current.setting === "auto" && current.effective === "region" && current.ensemble.some((member) => member.region === "waw") ? current : null;
+  });
+  check("a2 (default auto, two live regions): effective spread is region", true, JSON.stringify(auto.ensemble));
+
+  const onA1 = await warmCell(a1, "spread-a1");
+  const onA2 = await warmCell(a2, "spread-a2");
+  const proofsBefore = (await spread(a1)).fleet_proofs;
+  for (let index = 0; index < 10; index++) await put(a1, onA1.name, `warm${index}`);
+  const proofsAfter = (await spread(a1)).fleet_proofs;
+  check("writes on a1 are acknowledged on follower disks (fleet proofs)", proofsAfter > proofsBefore, `fleet_proofs ${proofsBefore} -> ${proofsAfter}`);
+
+  // 1. Followers present, bucket frozen: the acknowledgement does not need
+  //    the bucket.
+  await put(a1, onA1.name, "pre1");
+  freezeS3(true);
+  const fast = await put(a1, onA1.name, "bucket-frozen", 2500);
+  freezeS3(false);
+  check("bucket frozen, waw follower alive: the write is acknowledged without the bucket", fast.status === 200 && fast.ms < 2000, `${fast.status} in ${fast.ms} ms`);
+
+  // 2. The other region stops answering. Its leases run out.
+  signal(b1, "SIGSTOP");
+  signal(b2, "SIGSTOP");
+  const slowStart = now();
+  const during = await put(a1, onA1.name, "waw-frozen", 30_000);
+  check("waw frozen: a write on a1 is still acknowledged (through the bucket)", during.status === 200, `${during.status} in ${now() - slowStart} ms`);
+  const waiting = await until("a1 to report that it waits for a follower outside lon", 60, async () => {
+    const current = await spread(a1);
+    return current.effective === "region" && current.ensemble.length === 0 && current.waiting_for_outside_follower ? current : null;
+  });
+  check("a1 (spread region): no ensemble, although a2 in its own region is alive", true, JSON.stringify(waiting));
+  const any = await until("a2 (auto) to fall back to any", 60, async () => {
+    const current = await spread(a2);
+    return current.effective === "any" && current.ensemble.length === 1 && current.ensemble[0].node === "node-a1" ? current : null;
+  });
+  check("a2 (auto, one live region): effective spread is any, its follower is a1", true, JSON.stringify(any.ensemble));
+
+  // 3. Now the bucket freezes too. a1 may acknowledge only through the
+  //    bucket; a2 may acknowledge through its follower.
+  await put(a1, onA1.name, "pre2");
+  await put(a2, onA2.name, "pre2");
+  await sleep(300);
+  freezeS3(true);
+  const frozenAt = now();
+  let strictDone = null;
+  const strict = put(a1, onA1.name, "needs-bucket", 30_000).then((response) => { strictDone = now(); return response; });
+  const control = await put(a2, onA2.name, "needs-follower", 2500);
+  await sleep(Math.max(0, 2500 - (now() - frozenAt)));
+  const stillWaiting = strictDone === null;
+  freezeS3(false);
+  const thawedAt = now();
+  const late = await strict;
+  check("control, a2 (any): acknowledged by its in-region follower while the bucket is frozen", control.status === 200 && control.ms < 2000, `${control.status} in ${control.ms} ms`);
+  check(
+    "a1 (region): the write waits while waw and the bucket are frozen, and is acknowledged when the bucket returns",
+    stillWaiting && late.status === 200 && strictDone >= thawedAt,
+    `not acknowledged after 2500 ms; acknowledged ${strictDone - thawedAt} ms after the bucket returned`,
+  );
+  const rows = await read(a1, onA1.name);
+  check("every acknowledged row is there", ["bucket-frozen", "waw-frozen", "needs-bucket"].every((id) => rows.json?.ids.includes(id)), `${rows.status}`);
+
+  // 4. The frozen nodes return: they find their leases gone, fence
+  //    themselves and exit, and a supervisor starts them again.
+  signal(b1, "SIGCONT");
+  signal(b2, "SIGCONT");
+  const exits = [await waitExit(b1, 60), await waitExit(b2, 60)];
+  check("thawed nodes fence themselves and exit (code 3)", exits.every((exit) => exit.code === 3), JSON.stringify(exits));
+  startNode(b1);
+  startNode(b2);
+  await waitHealthy(b1);
+  await waitHealthy(b2);
+  const again = await until("a1 to hold a follower outside lon again", 90, async () => {
+    const current = await spread(a1);
+    return current.ensemble.some((member) => member.region === "waw") && !current.waiting_for_outside_follower ? current : null;
+  });
+  check("waw is back: a1 recruits a follower there again", true, JSON.stringify(again.ensemble));
+}
+
+// ── A whole region is lost ─────────────────────────────────────────────────
+
+async function regionLoss() {
+  section("kill -9 a whole region right after acknowledged writes");
+  for (const node of [a1, a2]) {
+    await until(`${node.name} to hold a follower in waw`, 90, async () => {
+      const current = await spread(node);
+      return current.effective === "region" && current.ensemble.some((member) => member.region === "waw");
+    });
+  }
+  const cells = [];
+  for (let index = 0; index < 6; index++) cells.push({ ...(await warmCell(index % 2 ? a2 : a1, "loss")), node: index % 2 ? a2 : a1, acked: ["first"] });
+  check("six cells in lon, three on each node", true, cells.map((cell) => cell.name).join(" "));
+
+  let writing = true;
+  let frozen = false;
+  let ackedWhileFrozen = 0;
+  const d1Acked = [];
+  let counter = 0;
+  const writer = async (cell) => {
+    while (writing) {
+      const id = `w${counter++}`;
+      const wasFrozen = frozen;
+      const response = await put(cell.node, cell.name, id, 5000);
+      if (response.status === 200) {
+        cell.acked.push(id);
+        if (wasFrozen && frozen) ackedWhileFrozen++;
+      }
+    }
+  };
+  const d1Writer = async () => {
+    while (writing) {
+      const id = `d${counter++}`;
+      const response = await call(a1, `/d1/put?id=${id}`, 5000);
+      if (response.status === 200) d1Acked.push(id);
+      await sleep(20);
+    }
+  };
+  const writers = [...cells.map(writer), d1Writer()];
+  await sleep(2500);
+  // From here on nothing reaches the bucket: every acknowledgement rests on
+  // follower disks alone.
+  freezeS3(true);
+  frozen = true;
+  await sleep(1200);
+  signal(a1, "SIGKILL");
+  signal(a2, "SIGKILL");
+  writing = false;
+  await Promise.all(writers);
+  frozen = false;
+  freezeS3(false);
+  const total = cells.reduce((sum, cell) => sum + cell.acked.length, 0);
+  check("writes were acknowledged while the bucket was frozen, then lon was killed", ackedWhileFrozen > 20, `${total} acknowledged writes on 6 cells, ${ackedWhileFrozen} of them with the bucket frozen; ${d1Acked.length} D1 writes`);
+
+  const started = now();
+  let missing = 0;
+  for (const cell of cells) {
+    const response = await until(`${cell.name} to answer from waw`, 120, async () => {
+      const current = await read(cells.indexOf(cell) % 2 ? b2 : b1, cell.name, 30_000);
+      return current.status === 200 ? current : null;
+    }, 500);
+    const have = new Set(response.json.ids);
+    const lost = cell.acked.filter((id) => !have.has(id));
+    missing += lost.length;
+    if (lost.length) note(`${cell.name}: missing ${lost.slice(0, 5).join(",")}`);
+  }
+  check("every acknowledged write is read back from waw", missing === 0, `${total} writes, ${missing} missing; cells available ${now() - started} ms after the kill`);
+  const d1 = await until("D1 to answer from waw", 120, async () => {
+    const current = await call(b1, "/d1", 30_000);
+    return current.status === 200 ? current : null;
+  }, 500);
+  const d1Have = new Set(d1.json.ids);
+  check("every acknowledged D1 write is read back from waw", d1Acked.every((id) => d1Have.has(id)), `${d1Acked.length} writes`);
+  const ownersNow = await owners(cells);
+  check("the cells now belong to waw nodes", ownersNow.every((owner) => regionOf(owner) === "waw"), [...new Set(ownersNow)].join(","));
+
+  // The site returns.
+  startNode(a1);
+  startNode(a2);
+  await waitHealthy(a1, 120);
+  await waitHealthy(a2, 120);
+  const back = await read(a1, cells[0].name);
+  // A write that was in flight at the kill can be there too: a missing
+  // acknowledgement does not prove a write absent.
+  const have = new Set(back.json?.ids ?? []);
+  check("lon returns: its nodes rejoin and serve the cells through waw", back.status === 200 && cells[0].acked.every((id) => have.has(id)), `${back.status}, ${have.size} rows for ${cells[0].acked.length} acknowledged writes`);
+  void base; void internal; void s3list;
+}

@@ -88,6 +88,28 @@ The fork checks a change with these steps:
 The smoke test runs one node on the local object store. It does not cover a
 fleet, a cloud bucket, a takeover, or telemetry.
 
+`scripts/fleet-test.sh` runs a fleet: several `celld` processes on one
+machine against a local S3 server ([versitygw](https://github.com/versity/versitygw),
+path in `VERSITYGW`). It is not part of CI, because CI has no S3 server. Run
+both modes before a release that touches the peer protocol, the leases, or
+the log tier:
+
+```sh
+VERSITYGW=path/to/versitygw scripts/fleet-test.sh mesh
+VERSITYGW=path/to/versitygw CELLD_UPSTREAM=path/to/celld-0.6.3 \
+  CELLD_FC1=path/to/celld-0.6.3-fc.1 scripts/fleet-test.sh upgrade
+```
+
+`mesh` starts four nodes in two regions with TLS peer listeners and an
+internal address that nothing listens on. It checks routing over TLS, the
+peer port against clients without the fleet secret, the certificate checks,
+balancing and drain by region, the durability spread, and the loss of a
+region. `upgrade` rolls three nodes under load from upstream v0.6.3 to
+0.6.3-fc.1 to the current build, then enables the peer listeners node by
+node. The header of the script lists the settings. The test freezes and
+kills processes on one machine, so it shows nothing about a real network
+between datacenters.
+
 Before a release, also check an upgrade and a rollback against the previous
 release. The second argument is the previous `celld` binary:
 
@@ -196,6 +218,152 @@ is not affected.
 
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
+
+### 0.6.3-fc.2
+
+Based on 0.6.3-fc.1.
+
+#### Mesh and regions
+
+One fleet can now run in several datacenters without a VPN between them.
+[Run a fleet across datacenters](README.md#run-a-fleet-across-datacenters)
+is the operator's page, and [security](security.md#the-peer-listener) has
+the threat model. This section records what changed and why.
+
+##### The peer listener
+
+**Before.** One internal listener served the operator API without
+authentication and the peer protocol without TLS. The fleet HMAC signed the
+peer-control requests and the establishment of a tunnel, and the calls
+inside a tunnel were plain HTTP. Nodes in two datacenters therefore needed a
+private overlay network.
+
+**The patch.**
+
+- `--peer-listen` (`CELLD_PEER_LISTEN`) opens a third listener that speaks
+  TLS 1.3 and serves only the routes that verify the fleet HMAC.
+  `--peer-advertise` (`CELLD_PEER_ADVERTISE`) is the address that other
+  nodes dial.
+- Each process creates an ECDSA P-256 key and a self-signed certificate at
+  startup. The certificate carries an HMAC under the fleet secret over the
+  node ID and the SHA-256 of the key. The lease publishes that SHA-256
+  (`peer_spki_sha256`) and the address (`peer_addr`).
+- A dialer accepts a server only with the fleet proof for the node that it
+  means to reach and, while that node's lease is live, only with the key
+  that the lease publishes. On a mismatch it refuses and reads the lease
+  again. A node whose lease has expired is accepted on the fleet proof
+  alone, because a restarting node serves its follower fragments before it
+  has a lease.
+- Two nodes use TLS when both have a peer listener. Every other pair uses
+  the internal address, so a fleet enables the listeners one node at a time.
+- The listener checks the HMAC on the request head before it reads a body or
+  selects a route. A connection that has not authenticated holds one of 256
+  slots (64 for one address) for 10 seconds at most.
+- `celld diagnose` and the operator commands (`celld d1`, `celld kv`,
+  `celld queue`) dial the peer listener of a node that has one.
+  `celld diagnose` prints `transport`, `fingerprint`, `reachable`, and
+  `region` for each node.
+
+The fingerprint in the lease is not sufficient alone, and neither is the
+fleet proof the whole design. The fingerprint is stale exactly when a fleet
+restarts as a whole and each node needs the fragments on the others, so the
+proof carries that case. The proof alone would let a second process that
+runs under the same node ID answer for the first, so the live lease decides
+between them.
+
+The TLS session is not bound into the request HMAC. A party between two
+nodes cannot finish the handshake as the target without the fleet secret,
+and a party with the secret needs no relay. The binding would change the
+signed request format and the peer protocol version for no gain.
+
+New dependency: `rcgen` 0.14 creates the certificate, with the `ring`
+provider that the build already uses. It adds `rcgen` and `yasna` to the
+compiled crates.
+
+##### Regions
+
+**Before.** A node picked the first two live peers as followers and
+balanced cells across the whole fleet. With two datacenters, both followers
+of a node could sit beside it, and the loss of the datacenter lost the
+acknowledged writes that the bucket did not hold yet. Balancing moved idle
+cells away from the datacenter that their users reach.
+
+**The patch.**
+
+- `--node-region` (`CELLD_REGION`) labels a node. The label is in the lease
+  (`region`), in `/state` (`mesh.region`), in `celld diagnose`, and in the
+  log events of the peer listener, the log ensemble, and a cell handoff
+  (`node_region`, `successor_region`). The flag is not `--region`, which is
+  the storage region.
+- `CELLD_DURABILITY_SPREAD` selects the followers. `region`: the ensemble
+  holds one follower outside the node's region and prefers one inside for
+  the second seat, or the node has no ensemble and acknowledges on the
+  bucket. The ensemble is write-all, so one outside member puts every fleet
+  proof outside the region. `any`: every follower counts, the node's own
+  region first. `auto`, the default: `region` while the node has a label
+  and a live node carries another one.
+- The latency rule that replaces a slow follower gives a follower outside
+  the region `CELLD_LOG_EVICT_REMOTE_BUDGET_MS` (default 250) where a
+  follower inside has 25 ms. Without this, a healthy follower 30 ms away
+  was replaced every 10 seconds.
+- Balancing computes each node's share inside its region and moves no cell
+  out of it. A pause, a stale lease, or an old release anywhere still stops
+  every move.
+- A drain and a pressure hand-off rank the peers of the node's own region
+  first and use another region only when none there can take the cell.
+- Takeover after a node or a site is lost is unchanged. The recovery of a
+  lost node's log already needs one follower with a complete copy, and with
+  the `region` spread one of the followers is outside the lost region.
+
+No lease timing and no takeover rule changed. A cell that another region
+took over stays there when the first region returns; nothing moves it back.
+
+##### Compatibility
+
+The lease gains three optional fields: `region`, `peer_addr`, and
+`peer_spki_sha256`. A node that sets none of the new options writes none of
+them, so its lease is the lease that fc.1 writes. Upstream v0.6.3 and fc.1
+ignore unknown lease fields, and the shared fleet sample keeps lease bodies
+as raw JSON, so an older node that refreshes the sample does not drop them.
+`PROTOCOL_VERSION` stays 5 and no peer message changed.
+
+An older node ignores the labels and dials only internal addresses. So roll
+every node to fc.2 first, and enable listeners and labels afterwards.
+
+##### What the tests showed
+
+`scripts/fleet-test.sh`, on one macOS ARM64 machine, lab profile:
+
+- **TLS.** Four nodes whose internal addresses lead nowhere served every
+  cell through every node, and D1 across regions.
+- **A stranger.** Plain HTTP and TLS 1.2 got no response. Without
+  credentials, every operator path answered 404 and every peer route 401,
+  with a 1 MiB body unread. With the fleet secret, a replay, a signature 60
+  seconds old, and a signature for another node were refused, and `/state`
+  was still 404. A silent client was dropped after 10.0 seconds. Of 200 idle
+  connections from one address, 168 were closed at once.
+- **Certificates.** A lease with another fingerprint: refused. A dialer
+  with another fleet secret: refused. After a restart, the peers followed
+  the new fingerprint.
+- **Balancing.** 48 cells created on one node ended as 25 and 23 on the two
+  nodes of its region, and none in the other region, which owned no cell.
+- **Drain.** A node that stopped gave its 16 cells to the other node of its
+  region. When that node stopped too, the cells went to the other region.
+- **Spread.** With a follower in the other region, a write was acknowledged
+  in 32 ms while the bucket was frozen. With the other region frozen and
+  `region` set, a write waited for the whole time the bucket was frozen and
+  was acknowledged 5 ms after it returned, while the follower in its own
+  region was alive. A node with `auto` acknowledged the same write in
+  221 ms through that follower.
+- **Loss of a region.** Six cells took 237 acknowledged writes, 77 of them
+  while the bucket was frozen. Then both nodes of the region were killed.
+  The other region served every cell 10 seconds later, with all 237 writes
+  and all acknowledged D1 writes.
+- **Rolling upgrade.** Three nodes under load, about 390 requests for each
+  roll. v0.6.3 restarted with v0.6.3: 1 failed request. v0.6.3 to fc.1: 1.
+  fc.1 to this build: 0. Peer listeners and labels enabled node by node: 0.
+  This build restarted with itself: 0. Every acknowledged write was read
+  back after each roll.
 
 ### 0.6.3-fc.1
 

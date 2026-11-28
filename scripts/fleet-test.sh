@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Multi-node fleet test: celld processes on localhost against a local S3
+# server. The smoke test (scripts/smoke.sh) covers one node; this covers what
+# only a fleet shows.
+#
+#   scripts/fleet-test.sh mesh      four nodes in two regions with TLS peer
+#                                   listeners: routing over TLS, a stranger on
+#                                   the peer port, certificate checks, region
+#                                   balancing, drain, the durability spread,
+#                                   and the loss of a whole region
+#   scripts/fleet-test.sh upgrade   rolling upgrade under load: upstream
+#                                   v0.6.3 -> 0.6.3-fc.1 -> this build, then
+#                                   the peer listener enabled node by node
+#
+# Environment:
+#   CELLD             this build (default: target/lab/celld)
+#   VERSITYGW         the versitygw binary, the S3 server (default: on PATH)
+#   CELLD_ESBUILD     esbuild, if it is not on PATH
+#   CELLD_UPSTREAM    upgrade only: a v0.6.3 binary
+#   CELLD_FC1         upgrade only: a 0.6.3-fc.1 binary
+#   FLEET_TEST_DIR    work directory with data and logs (default: a new
+#                     temporary directory; it is kept)
+#   FLEET_TEST_PORT_BASE  first of 60 local ports (default: 19200)
+#   FLEET_TEST_ONLY   mesh only: a comma list of tls, hostile, certs,
+#                     balance, drain, spread, loss
+#
+# Needs Node.js 22 or later. The run takes about five minutes per mode. The
+# test stops processes with SIGSTOP and SIGKILL, so it runs on one machine
+# and proves nothing about a network between datacenters.
+set -euo pipefail
+exec node "$(dirname "$0")/fleet-test/run.mjs" "${1:-mesh}"

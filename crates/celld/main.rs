@@ -3375,8 +3375,19 @@ fn serve_http_connection(
     // ~70 ms floor on a sub-millisecond VPC path). Responses must leave
     // when written, on every surface.
     let _ = stream.set_nodelay(true);
+    let peer = stream.peer_addr().ok();
+    // Fork: the peer listener. A stranger holds a slot of a fixed pool until
+    // the first request proves the fleet secret. A connection beyond the
+    // pool is closed here, before it costs a task.
+    let gate = if surface.is_peer() {
+        match peer.and_then(|address| peer_listener::PeerGate::admit(address.ip())) {
+            Some(gate) => Some(gate),
+            None => return Box::pin(async {}),
+        }
+    } else {
+        None
+    };
     Box::pin(async move {
-        let peer = stream.peer_addr().ok();
         // Serve on the runtime, not on this task. `main` drives its loop with
         // `block_on`, so serving there put every connection on one core.
         // Awaiting the spawned task keeps shutdown tracking unchanged.
@@ -3395,13 +3406,8 @@ fn serve_http_connection(
                 .await;
                 return;
             }
-            // Fork: the peer listener. A stranger holds a slot of a fixed
-            // pool until the first request proves the fleet secret, and the
-            // TLS handshake runs inside that same deadline.
-            let (Some(address), Some(acceptor)) = (peer, celld::mesh::acceptor()) else {
-                return;
-            };
-            let Some(gate) = peer_listener::PeerGate::admit(address.ip()) else {
+            // The TLS handshake runs inside the deadline of the slot.
+            let (Some(gate), Some(acceptor)) = (gate, celld::mesh::acceptor()) else {
                 return;
             };
             let handshake = tokio::time::timeout(
@@ -3547,6 +3553,7 @@ async fn recover_with_follower_listener(
     let (drain_tx, drain_rx) = watch::channel(false);
     let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let mut peer_accept = peer_listener::AcceptPace::default();
     tokio::pin!(recovery);
     let result = loop {
         celld::asyncrt::select! {
@@ -3566,18 +3573,17 @@ async fn recover_with_follower_listener(
             }
             // Fork: a peer in another datacenter reaches the follower disks
             // only through the peer listener.
-            accepted = accept_optional(peer_listener) => {
-                match accepted {
-                    Ok((stream, _)) => connections.push(serve_http_connection(
+            accepted = peer_accept.accept(peer_listener) => {
+                peer_accept.settled(accepted.as_ref().err());
+                if let Ok((stream, _)) = accepted {
+                    connections.push(serve_http_connection(
                         stream,
                         HttpSurface::PeerRecovery,
                         app.clone(),
                         shutdown_tx.clone(),
                         drain_rx.clone(),
                         CONNECTION_DRAIN_GRACE,
-                    )),
-                    // A stranger can make an accept fail. Recovery goes on.
-                    Err(_) => tokio::time::sleep(SHUTDOWN_ACCEPT_RETRY_INITIAL).await,
+                    ));
                 }
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
@@ -3588,15 +3594,6 @@ async fn recover_with_follower_listener(
     let _ = drain_tx.send(true);
     while connections.next().await.is_some() {}
     result
-}
-/// Accept on a listener that may not exist. Without one this never resolves.
-async fn accept_optional(
-    listener: Option<&tokio::net::TcpListener>,
-) -> std::io::Result<(tokio::net::TcpStream, std::net::SocketAddr)> {
-    match listener {
-        Some(listener) => listener.accept().await,
-        None => std::future::pending().await,
-    }
 }
 #[path = "main/cli.rs"]
 mod cli;
@@ -4660,58 +4657,52 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // and exits on exhaustion. Serve the retained follower disks
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
-            recover_with_follower_listener(
-                &internal_listener,
-                peer_bound.as_ref().map(|bound| &bound.listener),
-                app.clone(),
-                async {
-                    let ttl_backoff =
-                        std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
-                    let mut recovered = Ok(());
-                    // A boot waits behind a peer's live recovery claim and takes
-                    // it over only once its heartbeat is stale, so one attempt
-                    // can legitimately last as long as the peer's gather. The
-                    // bound is a backstop against a wedge, not a pace.
-                    for attempt in 1..=4u32 {
-                        recovered = match tokio::time::timeout(
-                            std::time::Duration::from_secs(15 * 60),
-                            manager.recover_self(),
-                        )
-                        .await
-                        {
-                            Ok(result) => result,
-                            Err(_) => Err(anyhow::anyhow!("predecessor recovery timed out")),
-                        };
-                        if recovered.is_ok() || attempt == 4 {
-                            break;
-                        }
-                        if let Err(error) = recovered.as_ref() {
-                            eprintln!(
-                                "celld predecessor recovery attempt {attempt} failed: {error:#}"
-                            );
-                        }
-                        // A refused-because-live predecessor lease is retried
-                        // when it expires, not a full TTL later: after a crash
-                        // the old lease has two thirds of its life left at most,
-                        // and the difference was pure outage. Any other failure
-                        // keeps the TTL backoff.
-                        let backoff = ttl_backoff.saturating_mul(attempt);
-                        let wait = match manager.predecessor_lease_remaining().await {
-                            Some(remaining) => {
-                                (remaining + std::time::Duration::from_millis(25)).min(backoff)
-                            }
-                            None => backoff,
-                        };
-                        tokio::time::sleep(wait).await;
+            let peers = peer_bound.as_ref().map(|bound| &bound.listener);
+            recover_with_follower_listener(&internal_listener, peers, app.clone(), async {
+                let ttl_backoff =
+                    std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
+                let mut recovered = Ok(());
+                // A boot waits behind a peer's live recovery claim and takes
+                // it over only once its heartbeat is stale, so one attempt
+                // can legitimately last as long as the peer's gather. The
+                // bound is a backstop against a wedge, not a pace.
+                for attempt in 1..=4u32 {
+                    recovered = match tokio::time::timeout(
+                        std::time::Duration::from_secs(15 * 60),
+                        manager.recover_self(),
+                    )
+                    .await
+                    {
+                        Ok(result) => result,
+                        Err(_) => Err(anyhow::anyhow!("predecessor recovery timed out")),
+                    };
+                    if recovered.is_ok() || attempt == 4 {
+                        break;
                     }
-                    recovered.map_err(|error| {
-                        anyhow::anyhow!(
-                            "refusing to install a lease over an unrecovered \
+                    if let Err(error) = recovered.as_ref() {
+                        eprintln!("celld predecessor recovery attempt {attempt} failed: {error:#}");
+                    }
+                    // A refused-because-live predecessor lease is retried
+                    // when it expires, not a full TTL later: after a crash
+                    // the old lease has two thirds of its life left at most,
+                    // and the difference was pure outage. Any other failure
+                    // keeps the TTL backoff.
+                    let backoff = ttl_backoff.saturating_mul(attempt);
+                    let wait = match manager.predecessor_lease_remaining().await {
+                        Some(remaining) => {
+                            (remaining + std::time::Duration::from_millis(25)).min(backoff)
+                        }
+                        None => backoff,
+                    };
+                    tokio::time::sleep(wait).await;
+                }
+                recovered.map_err(|error| {
+                    anyhow::anyhow!(
+                        "refusing to install a lease over an unrecovered \
                          predecessor log: {error:#}"
-                        )
-                    })
-                },
-            )
+                    )
+                })
+            })
             .await?;
             let mut owner = celld::node_log::DurabilityOwner::new(manager, durability == "fleet");
             owner.start_background(follower.clone());
@@ -5159,6 +5150,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut peer_accept = peer_listener::AcceptPace::default();
     let shutdown_mode = loop {
         celld::asyncrt::select! {
             connection = listener.accept() => {
@@ -5183,27 +5175,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     connection_grace,
                 ));
             }
-            connection = accept_optional(peer_listener_socket.as_ref()) => {
-                // Fork: the peer listener can face the internet, where an
-                // accept can fail for reasons a stranger controls. Such a
-                // failure must not stop the node.
-                match connection {
-                    Ok((stream, _)) => connections.push(serve_http_connection(
+            connection = peer_accept.accept(peer_listener_socket.as_ref()) => {
+                // Fork: the peer listener. A failed accept must not stop the
+                // node; `peer_accept` paces the next one.
+                peer_accept.settled(connection.as_ref().err());
+                if let Ok((stream, _)) = connection {
+                    connections.push(serve_http_connection(
                         stream,
                         HttpSurface::Peer,
                         app.clone(),
                         shutdown_tx.clone(),
                         connection_drain.clone(),
                         connection_grace,
-                    )),
-                    Err(error) => {
-                        tracing::warn!(
-                            event = "peer_accept_failed",
-                            %error,
-                            "could not accept a peer listener connection"
-                        );
-                        tokio::time::sleep(SHUTDOWN_ACCEPT_RETRY_INITIAL).await;
-                    }
+                    ));
                 }
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
