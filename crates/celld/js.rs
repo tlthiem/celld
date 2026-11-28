@@ -10078,9 +10078,17 @@ fn op_log(
             });
         }
     }
+    // The console level gates the line only. The tail Worker and the
+    // telemetry record above already have the call.
+    if !crate::log_control::console_enabled(&level) {
+        return;
+    }
     let displayed = match level.as_str() {
         "error" => format!("ERROR {body}"),
         "warn" => format!("WARN {body}"),
+        // Without the prefix a reader of the line cannot tell a debug call
+        // from `console.log`, and cannot filter one from the other.
+        "debug" => format!("DEBUG {body}"),
         _ => body,
     };
     tracing::info!(target: "cell_console", "{}", displayed);
