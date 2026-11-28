@@ -22,17 +22,40 @@
 pub enum Attempt {
     /// The peer answered that it no longer owns the cell. Nothing ran.
     NotOwner,
-    /// The connection was never established. No bytes reached the owner.
+    /// The attempt ended before the application request left this node: the
+    /// TCP connection was never established, or the peer tunnel that would
+    /// carry the request was refused during its own handshake (a peer that
+    /// is still starting or already stopping answers that handshake without
+    /// the peer protocol). No request bytes reached the owner.
     NeverConnected,
     /// The request was on the wire when the attempt failed. The owner may or
     /// may not have run it.
     Ambiguous,
 }
 
-/// Per-request redispatch state. Each recoverable failure class gets one retry,
-/// counted separately so a route that is both stale and unreachable still
-/// terminates. A connection retry costs a full connect timeout, so a second
-/// retry would add the same latency when the owner is genuinely down.
+/// What a forwarder does after one failed attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// Fail the caller: the attempt may have run, or the wait is over.
+    Stop,
+    /// Invalidate the route and dispatch again at once.
+    Redispatch,
+    /// Wait one backoff step, then invalidate the route and dispatch again.
+    /// The owner did not answer at all, so the next attempt can reach a
+    /// restarted owner or the node that took the cell over.
+    RedispatchAfterBackoff,
+    /// A reachable peer rejected this ownership generation. Wait and resolve
+    /// again without another attempt on the same generation.
+    WaitForOwner,
+}
+
+/// Per-request redispatch state. A stale route gets one retry per ownership
+/// generation, so a route that is both stale and unreachable still
+/// terminates. An attempt that never left this node is retried until the
+/// operation deadline: the first retry is immediate, because a stale pooled
+/// connection costs nothing to replace, and later ones are paced, because an
+/// owner that is restarting or whose lease is about to expire answers only
+/// after a wait.
 #[derive(Debug, Default)]
 pub struct Dispatcher {
     retried_not_owner: bool,
@@ -55,6 +78,25 @@ impl Dispatcher {
                 self.retried_never_connected = true;
                 true
             }
+        }
+    }
+
+    /// The complete policy for one failed attempt. `deadline_remaining_ms`
+    /// is what is left of the operation deadline that bounds the request.
+    ///
+    /// Only an attempt that provably did not start is ever sent again, so
+    /// waiting longer cannot run a handler twice. The deadline is the only
+    /// bound on an unreachable owner: a node that died keeps its lease for
+    /// up to one lease lifetime, and failing the caller earlier turns a
+    /// restart of one second into a burst of errors.
+    pub fn retry(&mut self, attempt: Attempt, deadline_remaining_ms: u64) -> Retry {
+        match attempt {
+            Attempt::Ambiguous => Retry::Stop,
+            Attempt::NotOwner if self.redispatch(attempt) => Retry::WaitForOwner,
+            Attempt::NotOwner => Retry::Stop,
+            Attempt::NeverConnected if self.redispatch(attempt) => Retry::Redispatch,
+            Attempt::NeverConnected if deadline_remaining_ms > 0 => Retry::RedispatchAfterBackoff,
+            Attempt::NeverConnected => Retry::Stop,
         }
     }
 }

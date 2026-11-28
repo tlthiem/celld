@@ -52,6 +52,11 @@ pub struct ActivitySnapshot {
     /// deadline. Counts one per retirement, including healthy renewals;
     /// lease-less adoption replies and explicit invalidations do not count.
     pub remote_route_refreshes: u64,
+    /// Generation swaps that stood down because running work held the cell
+    /// past the quiesce window. The parked requests ran on the old runtime.
+    pub swap_stand_downs: u64,
+    /// Parked requests answered `NodeUnavailable` at the operation deadline.
+    pub parked_expired: u64,
 }
 
 /// Management-facing lifecycle state derived atomically from [`State`].
@@ -127,6 +132,16 @@ pub struct Config {
     /// requests past ninety seconds. `None` restores the old behaviour, which
     /// callers use only when they need to observe an indefinite wait.
     pub operation_deadline_ms: Option<u64>,
+    /// How long a generation swap may park new requests behind work that
+    /// already runs on the cell. Past it the swap stands down, the parked
+    /// requests run on the old runtime, and the cell moves when it is next
+    /// idle or at the maximum age. Zero keeps the cell quiescing until the
+    /// maximum age, which parks every new request for that long.
+    pub swap_quiesce_ms: u64,
+    /// How long a shutdown drain lets work that already runs on a quiescing
+    /// cell finish before it cancels that work. Zero cancels at nomination.
+    /// A cell without running work is handed off at once either way.
+    pub drain_grace_ms: u64,
     /// How long a cell waits after a failed dead-owner log recovery
     /// before it re-enters ownership resolution.
     ///
@@ -397,6 +412,27 @@ pub enum Timer {
     /// stale retry after the cell moved on.
     OwnerLogRecoveryRetry {
         cell: CellId,
+        generation: u64,
+    },
+    /// Fires if `cell` still quiesces for a generation swap that has not
+    /// reached its safe point. The core then stands the swap down and serves
+    /// the parked requests on the old runtime, so work that holds the cell
+    /// cannot park new requests until the maximum age.
+    SwapQuiesce {
+        cell: CellId,
+        generation: u64,
+    },
+    /// Fires if requests are still parked on `cell` one operation deadline
+    /// after the first of them parked. Keyed by cell like `QueuedActivation`:
+    /// a parked request holds no operation, and the per-operation deadlines
+    /// bound each step of a transition but not the sum of the steps.
+    ParkedRequests {
+        cell: CellId,
+        generation: u64,
+    },
+    /// Fires when the shutdown drain's request grace ends: work that still
+    /// holds a quiescing cell is cancelled so the cell can be handed off.
+    DrainGrace {
         generation: u64,
     },
 }

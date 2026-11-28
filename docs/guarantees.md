@@ -83,7 +83,15 @@ Run celld under a supervisor that restarts the process, such as systemd, Docker
 with a restart policy, or Kubernetes. A node that loses its lease fences itself
 and exits, and without a restart the fleet loses that capacity. The supervisor
 must restart without an attempt limit and wait at least one lease lifetime
-between attempts.
+between attempts. With the default `fleet` durability, a restarted process
+with the same `CELLD_NODE` also waits by itself: it recovers the node log
+of its predecessor first, and it does not fence a predecessor whose lease
+is live. With `CELLD_RECOVER_OWN_LEASE=1` the process does not wait when
+the lock on its data directory proves that the predecessor exited; see
+[shut down and roll out a node](README.md#shut-down-and-roll-out-a-node).
+This removes a wait and no fence: the predecessor's record is fenced with a
+compare-and-swap, as an expired one is, and the lease of another node is
+never judged earlier.
 
 ## The mechanism
 

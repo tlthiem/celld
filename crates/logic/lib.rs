@@ -480,6 +480,17 @@ struct Cell {
     swapping: bool,
     /// A forced swap already cancelled this cell's activity. It asks once.
     swap_cancelled: bool,
+    /// A swap of this cell stood down because running work held it past the
+    /// quiesce window. The pump nominates it again only when it is idle,
+    /// eager, or past the maximum age, so it parks no request in between.
+    swap_deferred: bool,
+    /// The quiesce-window timer now watching this cell's swap, if one is.
+    swap_quiesce_generation: Option<u64>,
+    /// The shutdown drain already cancelled this cell's activity, at its
+    /// nomination or when the request grace ended. It asks once.
+    drain_cancelled: bool,
+    /// The deadline now watching the requests parked on this cell, if any.
+    parked_generation: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
     /// carrying any other generation has been outlived and expires nothing.
     queued_generation: Option<u64>,
@@ -615,6 +626,10 @@ impl Default for Cell {
             generation: 0,
             swapping: false,
             swap_cancelled: false,
+            swap_deferred: false,
+            swap_quiesce_generation: None,
+            drain_cancelled: false,
+            parked_generation: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
             last_used_mono_ms: 0,
@@ -649,6 +664,12 @@ pub struct State {
     /// released, pumped at most `max_releases` at a time. Sticky -- a
     /// draining node never goes back to serving.
     draining: bool,
+    /// The instant the drain stops waiting for work that runs on a
+    /// quiescing cell. A cell nominated at or after it is cancelled at
+    /// nomination, as every cell is when the grace is zero.
+    drain_cancel_at_mono_ms: u64,
+    /// The grace timer of the drain now under way.
+    drain_grace_generation: Option<u64>,
     /// Number of cell-table entries inspected by the shutdown release pump.
     /// Instrumentation uses this to enforce a structural work bound instead
     /// of timing a host whose speed is unrelated to the decision.
@@ -849,6 +870,8 @@ impl State {
             config,
             fenced: false,
             draining: false,
+            drain_cancel_at_mono_ms: 0,
+            drain_grace_generation: None,
             #[cfg(celld_internal_tests)]
             drain_table_visits: 0,
             quiescing_cells: BTreeSet::new(),
@@ -1976,6 +1999,7 @@ impl State {
         result: Result<Route, RequestError>,
         effects: &mut Vec<Effect>,
     ) {
+        cell.parked_generation = None;
         for request in std::mem::take(&mut cell.requests) {
             self.request_cells.remove(&request);
             if result == Ok(Route::Local) {
@@ -3003,6 +3027,20 @@ impl State {
                 self.retry_owner_log_recovery(&cell, generation, effects);
                 return;
             }
+            // The three below release callers or cancel work. None of them
+            // grants authority, so none depends on the lease.
+            Timer::SwapQuiesce { cell, generation } => {
+                self.swap_quiesce_expired(&cell, generation, effects);
+                return;
+            }
+            Timer::ParkedRequests { cell, generation } => {
+                self.expire_parked(&cell, generation, effects);
+                return;
+            }
+            Timer::DrainGrace { generation } => {
+                self.drain_grace_expired(generation, effects);
+                return;
+            }
             timer => timer,
         };
         // A retry has no held lease to validate against, so it is resolved
@@ -3563,7 +3601,9 @@ impl State {
     /// Route one event from an already-registered WebSocket. A regular or
     /// outbound socket keeps its resident runtime alive, so a shutdown drain
     /// must let that socket finish its message and close handlers locally.
-    /// Ordinary requests still wait for the successor once the cell quiesces.
+    /// Ordinary requests still wait for the successor once the cell quiesces,
+    /// and so do the events of a hibernatable socket while a generation swap
+    /// quiesces the cell.
     fn websocket_request(
         &mut self,
         request: RequestId,
@@ -3574,7 +3614,18 @@ impl State {
         let held_resident = self.node_authoritative()
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
-                    && cell.websockets.contains_key(&websocket)
+                    && cell.websockets.get(&websocket).is_some_and(|kind| {
+                        // A hibernatable socket outlives a generation swap,
+                        // so its events wait for the restarted runtime as a
+                        // request does. Served on the old runtime, steady
+                        // socket traffic keeps the cell active or behind an
+                        // output gate without a gap, the swap never reaches
+                        // its safe point, and every request parked behind it
+                        // waits until its caller gives up.
+                        !(cell.swapping
+                            && cell.quiescing
+                            && matches!(kind, WebSocketKind::Hibernatable))
+                    })
             });
         if held_resident {
             self.complete_request(&id, request, Ok(Route::Local), effects);
@@ -3597,8 +3648,8 @@ impl State {
     ///
     /// The cell must have the work that raised the gate: an active request
     /// that is not itself an admitted gate, or a firing alarm. Otherwise the
-    /// gate takes the ordinary route. A drain cancels the cell's work instead
-    /// of waiting for it, so it has no cycle to break.
+    /// gate takes the ordinary route. A drain that has cancelled the cell's
+    /// work no longer waits for it, so it has no cycle to break.
     ///
     /// A forced swap admits no further gate. It cancels the cell's activity
     /// once, from a snapshot of the active requests, so a gate admitted after
@@ -3607,9 +3658,12 @@ impl State {
     /// gate costs nothing.
     fn gate_request(&mut self, request: RequestId, id: CellId, effects: &mut Vec<Effect>) {
         let admitted = self.node_authoritative()
-            && !self.draining
             && self.cells.get(&id).is_some_and(|cell| {
                 matches!(cell.phase, Phase::Resident { .. })
+                    // A drain inside its request grace waits for the handler
+                    // as a swap does, so it has the same cycle to break. Once
+                    // it has cancelled the cell it admits no further gate.
+                    && (!self.draining || (cell.quiescing && !cell.drain_cancelled))
                     && !cell.swap_cancelled
                     && (self.runs_gate_source(&id)
                         || matches!(cell.alarm, Some(AlarmState::Firing { .. })))
@@ -3691,6 +3745,7 @@ impl State {
                 let first = cell.requests.is_empty();
                 cell.requests.insert(request);
                 self.request_cells.insert(request, id.clone());
+                self.watch_parked(&id, &mut cell, effects);
                 if first {
                     effects.push(Effect::AbandonEvictionStop {
                         op,
@@ -3706,9 +3761,11 @@ impl State {
                 self.request_cells.insert(request, id.clone());
             }
             phase => {
+                let phase = phase.clone();
                 cell.requests.insert(request);
                 self.request_cells.insert(request, id.clone());
-                match phase {
+                self.watch_parked(&id, &mut cell, effects);
+                match &phase {
                     Phase::Inactive | Phase::Remote { .. } => {
                         if matches!(phase, Phase::Remote { cache, .. } if !matches!(cache, RemoteCache::Uncached))
                         {
@@ -3816,6 +3873,9 @@ impl State {
             return;
         };
         cell.requests.remove(&request);
+        if cell.requests.is_empty() {
+            cell.parked_generation = None;
+        }
         // A clean-generation resume is node demand, not caller demand. If a
         // joined caller cancels, keep that resume queued so readiness can
         // still observe its terminal outcome.
@@ -5250,6 +5310,11 @@ impl State {
         self.generation_changed_mono_ms = self.now_mono_ms;
         self.swap_max_age_ms = max_age_ms;
         self.swap_eager_classes = eager_classes.iter().cloned().collect();
+        // A deferral belongs to the announcement it stood down under. The
+        // new one starts its own maximum age, so every cell is tried again.
+        for cell in self.cells.values_mut() {
+            cell.swap_deferred = false;
+        }
     }
 
     /// Whether this cell's class was named eager by the last announcement, so
@@ -5316,19 +5381,48 @@ impl State {
         let stale: Vec<CellId> = self
             .cells
             .iter()
-            .filter(|(_, cell)| {
+            .filter(|(id, cell)| {
                 matches!(cell.phase, Phase::Resident { .. })
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
                     && cell.generation != current
+                    // A cell whose swap stood down parks nothing until its
+                    // swap can finish at once: it is idle, or it is forced.
+                    && (!cell.swap_deferred
+                        || forced_by_age
+                        || self.swap_is_eager(id)
+                        || self.swap_safe_point(id))
             })
             .map(|(id, _)| id.clone())
             .collect();
         for id in stale.into_iter().take(room) {
+            // The window bounds only a swap that waits for running work. An
+            // idle cell stops below in this same pass, and a forced one is
+            // cancelled there.
+            let watched = self.config.swap_quiesce_ms > 0
+                && !forced_by_age
+                && !self.swap_is_eager(&id)
+                && !self.swap_safe_point(&id);
+            let generation = self.next_timer_generation;
+            if watched {
+                self.next_timer_generation = self
+                    .next_timer_generation
+                    .checked_add(1)
+                    .expect("timer generation exhausted");
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::SwapQuiesce {
+                        cell: id.clone(),
+                        generation,
+                    },
+                    at_mono_ms: self.now_mono_ms.saturating_add(self.config.swap_quiesce_ms),
+                });
+            }
             let cell = self.cells.get_mut(&id).expect("stale cell listed above");
             cell.swapping = true;
             cell.quiescing = true;
+            cell.swap_deferred = false;
+            cell.swap_quiesce_generation = watched.then_some(generation);
             self.quiescing_cells.insert(id);
         }
         let nominated: Vec<CellId> = self
@@ -5401,6 +5495,173 @@ impl State {
                 bounded: false,
             });
         }
+    }
+
+    /// A swap waited one quiesce window for work that still runs on its cell.
+    ///
+    /// Stand the swap down: the cell serves again on the old runtime, and
+    /// the requests the swap parked run there now. The pump takes the cell
+    /// again when it is idle, so the move then costs one restart and parks
+    /// nothing, or at the maximum age, when it cancels the work that holds
+    /// the cell. Without the window a single long request, a streamed
+    /// response, or a regular WebSocket parks every new request on the cell
+    /// until the maximum age.
+    fn swap_quiesce_expired(&mut self, id: &str, generation: u64, effects: &mut Vec<Effect>) {
+        let forced = self.current_generation != 0
+            && (self
+                .now_mono_ms
+                .saturating_sub(self.generation_changed_mono_ms)
+                >= self.swap_max_age_ms
+                || self.swap_is_eager(id));
+        let safe = self.swap_safe_point(id);
+        let Some(mut cell) = self.cells.remove(id) else {
+            return;
+        };
+        if cell.swap_quiesce_generation != Some(generation) {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        cell.swap_quiesce_generation = None;
+        // A drain owns every quiescing cell, a forced swap is about to cancel
+        // the work, and a cell at its safe point stops in this pass.
+        let waiting = cell.swapping
+            && cell.quiescing
+            && !cell.swap_cancelled
+            && matches!(cell.phase, Phase::Resident { .. });
+        if !waiting || self.draining || forced || safe {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        cell.swapping = false;
+        cell.quiescing = false;
+        cell.swap_deferred = true;
+        self.quiescing_cells.remove(id);
+        self.activity.swap_stand_downs = self.activity.swap_stand_downs.saturating_add(1);
+        self.finish_requests(id, &mut cell, Ok(Route::Local), effects);
+        self.cells.insert(id.to_string(), cell);
+    }
+
+    /// Watch the requests parked on `cell`, unless a deadline already does.
+    ///
+    /// A parked request holds no operation. Each step of the transition it
+    /// waits for has its own deadline, but a failed step can leave the cell
+    /// waiting for the next attempt with the same requests still attached,
+    /// and a quiescing cell waits for work no deadline watches at all. This
+    /// is the one bound on the sum.
+    fn watch_parked(&mut self, id: &str, cell: &mut Cell, effects: &mut Vec<Effect>) {
+        let Some(deadline_ms) = self.config.operation_deadline_ms else {
+            return;
+        };
+        if cell.parked_generation.is_some() {
+            return;
+        }
+        let generation = self.next_timer_generation;
+        self.next_timer_generation = self
+            .next_timer_generation
+            .checked_add(1)
+            .expect("timer generation exhausted");
+        cell.parked_generation = Some(generation);
+        effects.push(Effect::ScheduleTimer {
+            timer: Timer::ParkedRequests {
+                cell: id.to_string(),
+                generation,
+            },
+            at_mono_ms: self.now_mono_ms.saturating_add(deadline_ms),
+        });
+    }
+
+    /// Requests have been parked on a cell for one operation deadline.
+    ///
+    /// A cold activation keeps its callers: a restore and a dead owner's log
+    /// recovery scale with the data, the admission queues have their own
+    /// deadline, and failing those callers would only restart the same work.
+    /// Every other parked request waits for a transition that should have
+    /// ended long ago, so it is answered `NodeUnavailable`. Nothing ran for
+    /// it, and its caller can resolve the owner again.
+    fn expire_parked(&mut self, id: &str, generation: u64, effects: &mut Vec<Effect>) {
+        let Some(mut cell) = self.cells.remove(id) else {
+            return;
+        };
+        if cell.parked_generation != Some(generation) {
+            self.cells.insert(id.to_string(), cell);
+            return;
+        }
+        cell.parked_generation = None;
+        let cold = matches!(
+            cell.phase,
+            Phase::WaitingActivation
+                | Phase::WaitingCapacity
+                | Phase::RecoveringOwnerLog { .. }
+                | Phase::WaitingOwnerLogRecovery { .. }
+                | Phase::Restoring { .. }
+        );
+        if !cold {
+            // An ownership-only handoff request is the successor's own
+            // bookkeeping. Its executor cancels it; it is no parked caller.
+            let expired: Vec<RequestId> = cell
+                .requests
+                .iter()
+                .copied()
+                .filter(|request| !self.handoff_requests.contains(request))
+                .collect();
+            for request in expired {
+                cell.requests.remove(&request);
+                self.request_cells.remove(&request);
+                self.activity.parked_expired = self.activity.parked_expired.saturating_add(1);
+                self.complete_request(id, request, Err(RequestError::NodeUnavailable), effects);
+            }
+        }
+        let callers = cell
+            .requests
+            .iter()
+            .any(|request| !self.handoff_requests.contains(request));
+        if callers {
+            self.watch_parked(id, &mut cell, effects);
+        }
+        self.cells.insert(id.to_string(), cell);
+    }
+
+    /// The drain's request grace ended. Cancel what still runs on every
+    /// quiescing cell, exactly as a drain without a grace does at nomination,
+    /// so the cell can prove its data durable and leave.
+    fn drain_grace_expired(&mut self, generation: u64, effects: &mut Vec<Effect>) {
+        if !self.draining || self.drain_grace_generation != Some(generation) {
+            return;
+        }
+        self.drain_grace_generation = None;
+        let quiescing: Vec<CellId> = self.quiescing_cells.iter().cloned().collect();
+        for id in quiescing {
+            self.cancel_drain_activity(&id, effects);
+        }
+    }
+
+    /// Cancel the work that holds one quiescing cell out of its handoff.
+    fn cancel_drain_activity(&mut self, id: &str, effects: &mut Vec<Effect>) {
+        let requests: Vec<RequestId> = self
+            .active_requests
+            .iter()
+            .filter_map(|(request, cell)| (cell == id).then_some(*request))
+            .collect();
+        let Some(cell) = self.cells.get_mut(id) else {
+            return;
+        };
+        if cell.drain_cancelled {
+            return;
+        }
+        cell.drain_cancelled = true;
+        let alarm = match cell.alarm {
+            Some(AlarmState::Firing { op, .. }) => Some(op),
+            _ => None,
+        };
+        let websockets = cell.websockets.keys().copied().collect();
+        self.cancel_cell_outputs(id, effects);
+        effects.push(Effect::CancelCellActivity {
+            cell: id.to_string(),
+            requests,
+            websockets,
+            alarm,
+            keep_hibernatable: false,
+        });
     }
 
     /// The generation a cell's runtime was started on, if it has one.
@@ -5575,7 +5836,23 @@ impl State {
     /// thousands turns its own shutdown into the restore storm the eviction
     /// bound exists to prevent, and trips the `validate` ceiling besides.
     fn release_all(&mut self, effects: &mut Vec<Effect>) {
-        self.draining = true;
+        if !self.draining {
+            self.draining = true;
+            self.drain_cancel_at_mono_ms =
+                self.now_mono_ms.saturating_add(self.config.drain_grace_ms);
+            if self.config.drain_grace_ms > 0 {
+                let generation = self.next_timer_generation;
+                self.next_timer_generation = self
+                    .next_timer_generation
+                    .checked_add(1)
+                    .expect("timer generation exhausted");
+                self.drain_grace_generation = Some(generation);
+                effects.push(Effect::ScheduleTimer {
+                    timer: Timer::DrainGrace { generation },
+                    at_mono_ms: self.drain_cancel_at_mono_ms,
+                });
+            }
+        }
         self.pump_release(effects);
     }
 
@@ -5712,27 +5989,29 @@ impl State {
             if in_flight >= self.config.max_releases {
                 return;
             }
-            let requests = self
-                .active_requests
-                .iter()
-                .filter_map(|(request, cell)| (cell == &id).then_some(*request))
-                .collect();
             let cell = self.cells.get_mut(&id).expect("resident cell listed above");
-            let alarm = match cell.alarm {
-                Some(AlarmState::Firing { op, .. }) => Some(op),
-                _ => None,
-            };
             cell.quiescing = true;
+            cell.drain_cancelled = false;
             self.quiescing_cells.insert(id.clone());
-            let websockets = cell.websockets.keys().copied().collect();
-            self.cancel_cell_outputs(&id, effects);
-            effects.push(Effect::CancelCellActivity {
-                cell: id.clone(),
-                requests,
-                websockets,
-                alarm,
-                keep_hibernatable: false,
-            });
+            if self.now_mono_ms >= self.drain_cancel_at_mono_ms {
+                self.cancel_drain_activity(&id, effects);
+            } else {
+                // Inside the request grace the work that already runs here
+                // finishes, and its outputs leave through the gate as usual.
+                // The sockets close now: a client reconnects to the
+                // successor, and nothing else on the handoff path visits a
+                // socket whose cell goes idle before the grace ends. The
+                // effect also tells the shell that the cell entered the
+                // handoff cohort, whether or not it holds a socket.
+                let websockets = cell.websockets.keys().copied().collect();
+                effects.push(Effect::CancelCellActivity {
+                    cell: id.clone(),
+                    requests: Vec::new(),
+                    websockets,
+                    alarm: None,
+                    keep_hibernatable: false,
+                });
+            }
             in_flight += 1;
             let _ = self.begin_eviction(&id, true, effects);
         }
@@ -7020,6 +7299,8 @@ fn phase_requires_activation_permit(phase: &Phase, swapping: bool) -> bool {
 fn set_phase(occupied: &mut usize, cell: &mut Cell, phase: Phase) {
     if !matches!(&phase, Phase::Resident { .. }) {
         cell.quiescing = false;
+        cell.drain_cancelled = false;
+        cell.swap_quiesce_generation = None;
     }
     // Ownership follows the confirmed phases and survives the transient
     // wake phases between them; a phase that names another owner, no owner,

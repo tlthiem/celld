@@ -248,6 +248,24 @@ type HttpReply = Response<UnsyncBoxBody<Bytes, std::io::Error>>;
 
 const STALE_ROUTE_HEADER: &str = "x-cells-route-error";
 const STALE_ROUTE_VALUE: &str = "stale-owner";
+/// The peer could not route the request at all: it holds no lease yet, or
+/// the request waited out a transition there. No handler ran. Unlike a stale
+/// owner, the same route can work a moment later, so the forwarder tries it
+/// again after a backoff. A forwarder that does not know this value passes
+/// the 503 on as before.
+const UNROUTED_ROUTE_VALUE: &str = "unrouted";
+
+/// A peer answered that it could not route the request. Nothing ran.
+#[derive(Debug)]
+struct PeerUnrouted;
+
+impl std::fmt::Display for PeerUnrouted {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("peer could not route the request")
+    }
+}
+
+impl std::error::Error for PeerUnrouted {}
 /// Marks a forwarded fetch whose handler failed on the owner, so the caller's
 /// `stub.fetch()` rejects as it does for a local owner. Without the marker a
 /// remote handler failure looks like an application 500 response.
@@ -409,6 +427,10 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
     } else if error
         .downcast_ref::<reqwest::Error>()
         .is_some_and(reqwest::Error::is_connect)
+        || error
+            .downcast_ref::<peer_tunnel::TunnelNotEstablished>()
+            .is_some()
+        || error.downcast_ref::<PeerUnrouted>().is_some()
     {
         celld_logic::routing::Attempt::NeverConnected
     } else {
@@ -420,6 +442,7 @@ fn classify_remote_attempt(error: &anyhow::Error) -> celld_logic::routing::Attem
 enum RemoteRetryAction {
     Stop,
     Redispatch,
+    RedispatchAfterBackoff,
     WaitForOwner,
 }
 
@@ -477,21 +500,17 @@ impl RemoteRouteRetry {
     }
 
     fn failed(&mut self, attempt: celld_logic::routing::Attempt) -> RemoteRetryAction {
-        match attempt {
-            celld_logic::routing::Attempt::Ambiguous => RemoteRetryAction::Stop,
-            celld_logic::routing::Attempt::NotOwner => {
-                if !self.dispatcher.redispatch(attempt) {
-                    return RemoteRetryAction::Stop;
-                }
+        let remaining_ms = self.deadline_ms.saturating_sub(celld::asyncrt::mono_ms());
+        match self.dispatcher.retry(attempt, remaining_ms) {
+            celld_logic::routing::Retry::Stop => RemoteRetryAction::Stop,
+            celld_logic::routing::Retry::Redispatch => RemoteRetryAction::Redispatch,
+            celld_logic::routing::Retry::RedispatchAfterBackoff => {
+                RemoteRetryAction::RedispatchAfterBackoff
+            }
+            celld_logic::routing::Retry::WaitForOwner => {
                 self.blocked = true;
                 RemoteRetryAction::WaitForOwner
             }
-            celld_logic::routing::Attempt::NeverConnected
-                if self.dispatcher.redispatch(attempt) =>
-            {
-                RemoteRetryAction::Redispatch
-            }
-            celld_logic::routing::Attempt::NeverConnected => RemoteRetryAction::Stop,
         }
     }
 
@@ -521,7 +540,11 @@ impl RemoteRouteRetry {
         let outcome = match action {
             RemoteRetryAction::Stop => RemoteRetryOutcome::Stop,
             RemoteRetryAction::Redispatch => RemoteRetryOutcome::Ready,
-            RemoteRetryAction::WaitForOwner => self.wait(cancel).await,
+            // An owner that did not answer is tried again after the wait:
+            // unlike a rejected generation, nothing proved the route wrong.
+            RemoteRetryAction::RedispatchAfterBackoff | RemoteRetryAction::WaitForOwner => {
+                self.wait(cancel).await
+            }
         };
         if outcome == RemoteRetryOutcome::Ready {
             self.invalidate(app, scope).await;
@@ -1240,6 +1263,18 @@ async fn dispatch_do_call(app: AppHandle, call: DoCallReq) {
                             }),
                         ));
                     }
+                    if response
+                        .headers()
+                        .get(STALE_ROUTE_HEADER)
+                        .is_some_and(|value| value == UNROUTED_ROUTE_VALUE)
+                    {
+                        abort.disarm();
+                        return Err(owner_unreachable(
+                            scope,
+                            &addr,
+                            anyhow::Error::new(PeerUnrouted),
+                        ));
+                    }
                     let status = response.status().as_u16();
                     if status == 101 {
                         // A tunneled upgrade: the inner 101 is the cell's
@@ -1489,6 +1524,14 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     {
                         Some(celld_logic::routing::Attempt::NotOwner)
                     }
+                    Ok(response)
+                        if response
+                            .headers()
+                            .get(STALE_ROUTE_HEADER)
+                            .is_some_and(|value| value == UNROUTED_ROUTE_VALUE) =>
+                    {
+                        Some(celld_logic::routing::Attempt::NeverConnected)
+                    }
                     Ok(_) => None,
                 };
                 if let Some(attempt) = attempt {
@@ -1502,7 +1545,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                         }
                         RemoteRetryOutcome::Stop => match response {
                             Err(error) => anyhow::bail!("remote RPC transport failed: {error:#}"),
-                            Ok(_) => anyhow::bail!("remote RPC owner was stale"),
+                            Ok(_) => anyhow::bail!("remote RPC owner was stale or could not route"),
                         },
                     }
                 }
@@ -2172,6 +2215,21 @@ pub(crate) async fn dispatch_forwarded_fetch(
             );
             stale
         }
+        // The node could not route the request at all: it holds no lease,
+        // or the request waited out a transition here. No handler ran, so
+        // the forwarder resolves the owner and tries again instead of
+        // handing this refusal to the application as the cell's response.
+        Err(error @ (RequestError::NodeUnavailable | RequestError::NodeFenced)) => {
+            let mut unrouted = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("route failed: {error:?}"),
+            );
+            unrouted.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(UNROUTED_ROUTE_VALUE),
+            );
+            unrouted
+        }
         Err(error) => response(
             StatusCode::SERVICE_UNAVAILABLE,
             format!("route failed: {error:?}"),
@@ -2285,6 +2343,19 @@ pub(crate) async fn dispatch_forwarded_rpc(
                 hyper::header::HeaderValue::from_static(STALE_ROUTE_VALUE),
             );
             return peer_response(stale);
+        }
+        // As for a forwarded fetch: nothing ran, so the caller resolves the
+        // owner and tries again instead of failing the RPC.
+        Err(error @ (RequestError::NodeUnavailable | RequestError::NodeFenced)) => {
+            let mut unrouted = response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("route failed: {error:?}"),
+            );
+            unrouted.headers_mut().insert(
+                hyper::header::HeaderName::from_static(STALE_ROUTE_HEADER),
+                hyper::header::HeaderValue::from_static(UNROUTED_ROUTE_VALUE),
+            );
+            return peer_response(unrouted);
         }
         Err(error) => Err(anyhow::anyhow!("route failed: {error:?}")),
     };
@@ -2814,6 +2885,34 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
     }
 }
 
+/// The header that tells a load balancer how a draining node answered.
+/// `refused`: the request never started, so any method is safe to send to
+/// another node. `cut`: the request ran into the handoff's request grace, so
+/// only an idempotent request is safe to send again.
+const DRAIN_HEADER: &str = "x-celld-drain";
+
+/// A 503 that sends the client to another node: retry soon, on a new
+/// connection, because this node is leaving.
+fn drain_response(outcome: &'static str) -> HttpReply {
+    let mut reply = response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{\"ok\":false,\"draining\":true}",
+    );
+    reply.headers_mut().insert(
+        hyper::header::RETRY_AFTER,
+        hyper::header::HeaderValue::from_static("1"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::HeaderName::from_static(DRAIN_HEADER),
+        hyper::header::HeaderValue::from_static(outcome),
+    );
+    reply
+}
+
 async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -2825,19 +2924,7 @@ async fn handle_public(
         None
     } else {
         let Some(admission) = app.admit_public() else {
-            let mut refused = response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{\"ok\":false,\"draining\":true}",
-            );
-            refused.headers_mut().insert(
-                hyper::header::RETRY_AFTER,
-                hyper::header::HeaderValue::from_static("1"),
-            );
-            refused.headers_mut().insert(
-                hyper::header::CONNECTION,
-                hyper::header::HeaderValue::from_static("close"),
-            );
-            return Ok(refused);
+            return Ok(drain_response("refused"));
         };
         Some(admission)
     };
@@ -2854,7 +2941,22 @@ async fn handle_public(
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
-        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
+        _ if app.runtime.is_some() => {
+            // The handoff's request grace bounds an admitted request. Past
+            // it the handler is dropped, as a client disconnect drops it,
+            // and the client is sent to another node. Without the bound one
+            // slow request held the handoff of every cell on the node.
+            let mut cut = app.drain_cut.subscribe();
+            let abandoned = connection.clone();
+            celld::asyncrt::select_biased! {
+                "a finished response wins a tie with the shutdown request grace";
+                reply = handle_ingress(request, app, connection) => reply,
+                _ = cut.wait_for(|cut| *cut) => {
+                    abandoned.abort_all();
+                    drain_response("cut")
+                }
+            }
+        }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     if draining {
@@ -3774,6 +3876,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let max_releases = celld::env_vars::positive::<usize>("CELLD_RELEASES")?
         .unwrap_or(DEFAULT_MAX_CONCURRENT_RELEASES);
+    // A lease renews at a third of its lifetime, and a renewal that does
+    // not land before the published expiry fences the node. Below this
+    // value one slow conditional write is enough.
+    let lease_ttl_ms = lease_ttl_ms_from_environment();
+    if lease_ttl_ms < 3_000 {
+        tracing::warn!(
+            event = "lease_ttl_below_tested_floor",
+            lease_ttl_ms,
+            renew_every_ms = lease_ttl_ms / 3,
+            "CELLD_TTL_MS is below 3000; a conditional write to the bucket slower \
+             than the renewal interval can fence this node"
+        );
+    }
     let data_dir = std::env::var_os("CELLD_TEST_DATA_DIR")
         .or_else(|| std::env::var_os("CELLD_WATCH"))
         .map(std::path::PathBuf::from)
@@ -4174,6 +4289,30 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     )
     .await?;
     let process_generation = actor.lease_spec.generation.clone();
+    // Held for the life of the process. What it proves about the process
+    // that ran here before is used only with CELLD_RECOVER_OWN_LEASE.
+    let (_session_lock, predecessor) =
+        match celld::session_lock::acquire(&data_dir, &format!("{node}/{process_generation}")) {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                tracing::warn!(
+                    event = "session_lock_unavailable",
+                    %error,
+                    "could not take the data directory session lock"
+                );
+                (
+                    None,
+                    celld::session_lock::Predecessor::Unknown("the lock file is unavailable"),
+                )
+            }
+        };
+    if predecessor == celld::session_lock::Predecessor::Running {
+        tracing::warn!(
+            event = "session_lock_held",
+            "another process holds this data directory; one node id and one \
+             data directory belong to one process"
+        );
+    }
     let ownership_name = actor.ownership.name();
     // Keep the fleet reader beside the readiness task before the actor moves
     // to its isolated thread. Both handles share the same lease adapter, so
@@ -4217,6 +4356,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         public_in_flight: Arc::new(AtomicUsize::new(0)),
+        drain_cut: Arc::new(watch::channel(false).0),
         drain_pins,
         trust_forwarded_headers: settings.trust_forwarded_headers,
         max_outbound_websockets: celld::env_vars::positive_or(
@@ -4273,6 +4413,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 celld::node_log::eviction_policy_from_env()?,
             ));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
+            if celld::env_vars::flag("CELLD_RECOVER_OWN_LEASE", false)? {
+                match &predecessor {
+                    celld::session_lock::Predecessor::Exited(session) => {
+                        tracing::info!(
+                            event = "predecessor_exit_proven",
+                            %session,
+                            "the previous process on this data directory has exited"
+                        );
+                        manager.set_exited_predecessor(session);
+                    }
+                    unproven => tracing::info!(
+                        event = "predecessor_exit_unproven",
+                        reason = unproven.reason(),
+                        "recovery waits for the predecessor lease to expire"
+                    ),
+                }
+            }
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this
             // session is about to replace, and the install writes a fresh
@@ -4307,10 +4464,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     if let Err(error) = recovered.as_ref() {
                         eprintln!("celld predecessor recovery attempt {attempt} failed: {error:#}");
                     }
-                    // At least one full TTL between attempts, so a
-                    // refused-because-live predecessor lease has expired
-                    // by the retry.
-                    tokio::time::sleep(ttl_backoff.saturating_mul(attempt)).await;
+                    // A refused-because-live predecessor lease is retried
+                    // when it expires, not a full TTL later: after a crash
+                    // the old lease has two thirds of its life left at most,
+                    // and the difference was pure outage. Any other failure
+                    // keeps the TTL backoff.
+                    let backoff = ttl_backoff.saturating_mul(attempt);
+                    let wait = match manager.predecessor_lease_remaining().await {
+                        Some(remaining) => {
+                            (remaining + std::time::Duration::from_millis(25)).min(backoff)
+                        }
+                        None => backoff,
+                    };
+                    tokio::time::sleep(wait).await;
                 }
                 recovered.map_err(|error| {
                     anyhow::anyhow!(
@@ -4442,10 +4608,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             tokio::spawn(async move {
                 let started = std::time::Instant::now();
                 let mut deadline_reported = false;
-                let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut first = true;
                 loop {
-                    tick.tick().await;
+                    // The first check usually fails only because this
+                    // node's own lease is not in the bucket yet. A fixed
+                    // one-second cadence then kept a restarted node out of
+                    // its load balancer for a second it had nothing to wait
+                    // for, so the first seconds poll faster.
+                    if !std::mem::take(&mut first) {
+                        let pause = if started.elapsed() < std::time::Duration::from_secs(3) {
+                            std::time::Duration::from_millis(100)
+                        } else {
+                            std::time::Duration::from_secs(1)
+                        };
+                        tokio::time::sleep(pause).await;
+                    }
                     let (current, peers) = tokio::join!(
                         celld::drain_token::read(&bucket),
                         ownership.read_capacity_peers()
@@ -4926,15 +5103,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let handoff_deadline =
         process_deadline - std::time::Duration::from_millis(token_release_reserve_ms);
-    // Stop public admission immediately. Before a handoff changes any cell
-    // lifecycle, finish the public requests which crossed the old admission
-    // gate. A DO call reaches its output gate only after it writes, so
-    // beginning the final durability cut first would let that call cross the
-    // cut without a core activity pin. Peer connections stay open:
-    // cells outside the current batch must remain reachable during handoff.
+    // Stop public admission immediately. The requests which crossed the old
+    // admission gate keep running: the handoff gives them the request grace
+    // and does not wait for them before it moves the cells that are idle.
+    // Peer connections stay open: cells outside the current batch must
+    // remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let stall_window = std::time::Duration::from_millis(drain_ms);
+    let request_grace_ms = celld::env_vars::shutdown_request_grace_ms()?;
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
     // it could serve a health response or authenticated peer request.
@@ -5047,25 +5224,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     Some(celld::drain_token::Outcome::Disabled);
             }
         }
-        let pre_drain_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+        // The handoff waits only for its turn. A request that already runs
+        // does not hold it: the core hands every idle cell off at once, lets
+        // running work finish inside the request grace, and parks new calls
+        // for the successor. A cell's final durability proof starts only
+        // when no request and no output gate pins the cell, so a call that
+        // writes after the handoff began either holds its own cell here or
+        // runs on the successor.
         let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
-        let mut admitted = None;
-        let admitted_drained = loop {
-            if admitted.is_none() && app.public_in_flight() == 0 {
-                admitted = Some(true);
-            }
-            if let Some(admitted_drained) = admitted {
-                let token_ready = drain_token.lock().expect("drain token slot").is_some();
-                #[cfg(all(test, celld_internal_tests))]
-                let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
-                if token_ready {
-                    break admitted_drained;
-                }
+        let handoff_ready = loop {
+            let token_ready = drain_token.lock().expect("drain token slot").is_some();
+            #[cfg(all(test, celld_internal_tests))]
+            let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
+            if token_ready {
+                break true;
             }
             celld::asyncrt::select! {
-                _ = tokio::time::sleep_until(pre_drain_deadline), if admitted.is_none() => {
-                    admitted = Some(false);
-                }
                 _ = tokio::time::sleep_until(handoff_deadline) => break false,
                 _ = pre_drain_tick.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
@@ -5151,23 +5325,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             Some(celld::drain_token::Outcome::Acquired(hold)) => Some(hold),
             _ => None,
         };
-        if !admitted_drained {
-            tracing::warn!(
-                event = "shutdown_pre_drain_forced",
+        if handoff_ready {
+            tracing::info!(
+                event = "shutdown_handoff_started",
                 public_in_flight = app.public_in_flight(),
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
-                service_calls = service_calls.len(),
-                queue_calls = queue_calls.len(),
-                asset_calls = asset_calls.len(),
-                grace_ms = stall_window.as_millis(),
-                "shutdown reached its admitted-request deadline before cell handoff"
+                request_grace_ms,
+                "cell handoff started; running requests have the request grace to finish"
             );
-        }
-        if admitted_drained {
             let _ = app.tx.send(Message::ReleaseAll);
+            // A socket this node only relays to a cell elsewhere closes
+            // now too, like the sockets of the cells it hands off.
+            peer_tunnel::close_spliced_websockets();
         }
-        admitted_drained
+        handoff_ready
     } else {
         let _ = connection_drain_tx.send(true);
         let _ = app.tx.send(Message::BeginPreserve);
@@ -5177,6 +5349,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // deadline. A deadline-cut cell keeps its durable owner record and follows
     // the same lease-expiry recovery path as an abrupt process loss.
     let mut stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+    // The public cut comes a moment before the core cancels the work on a
+    // quiescing cell, so a public request is answered 503 and sent to
+    // another node instead of failing inside its handler.
+    let request_cut_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(
+            request_grace_ms.saturating_sub((request_grace_ms / 4).min(200)),
+        );
+    let mut request_cut_sent = shutdown_mode != ShutdownMode::Handoff;
     let mut handed_off = 0;
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
@@ -5241,7 +5421,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
             });
             let completely_drained = match shutdown_mode {
-                ShutdownMode::Handoff => core_drained,
+                // A request that outlives its cell's handoff finishes on the
+                // successor through this node, so the process waits for it,
+                // for at most the request grace.
+                ShutdownMode::Handoff => core_drained && app.public_in_flight() == 0,
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
             if completely_drained {
@@ -5267,6 +5450,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     process_deadline_fired = tokio::time::Instant::now() >= handoff_deadline;
                     break false;
                 },
+                _ = tokio::time::sleep_until(request_cut_deadline), if !request_cut_sent => {
+                    request_cut_sent = true;
+                    let public_in_flight = app.public_in_flight();
+                    if public_in_flight > 0 {
+                        tracing::warn!(
+                            event = "shutdown_request_grace_expired",
+                            public_in_flight,
+                            request_grace_ms,
+                            "requests still running at the request grace are answered 503"
+                        );
+                    }
+                    app.drain_cut.send_replace(true);
+                }
                 _ = handoff.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
                     let Some(connection) = connection else {
@@ -5364,6 +5560,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let _ = connection_drain_tx.send(true);
     let _ = drain_connection_tx.send(true);
+    // Nothing below serves a new connection. Closing the channel ends both
+    // acceptors, which closes the listeners, so a peer that dials this node
+    // during the final flush is refused at once. Left open, the listeners
+    // accepted those connections into a queue nobody read: a leader that
+    // used this node as its log follower then waited out its own backstop
+    // on every write, more than a second each, until the process exited.
+    shutdown_connection_rx.close();
+    while shutdown_connection_rx.try_recv().is_ok() {}
     // Release the token whether or not the drain completed: the process is
     // about to exit either way, and the next donor must not wait out the TTL.
     // The connection flush below needs nothing from the token, so releasing
@@ -5392,7 +5596,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             event = "shutdown_handoff_not_started",
             drain_ms,
             admitted_public = app.public_in_flight(),
-            "the shutdown pre-drain did not finish"
+            "the drain token wait outlived the handoff deadline"
         );
     } else if !drained && shutdown_mode == ShutdownMode::Handoff {
         let drain_state = before_process_deadline(

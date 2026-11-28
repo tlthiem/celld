@@ -4004,6 +4004,10 @@ pub struct NodeLogManager {
     /// Every predecessor session's log is proven recovered; see
     /// `ensure_predecessors_recovered` for why this can latch.
     predecessors_clean: std::sync::atomic::AtomicBool,
+    /// A session of this node whose process is proven to have exited
+    /// (`crate::session_lock`). Its lease can still be live in the bucket,
+    /// and recovery does not wait for that lease to expire.
+    exited_predecessor: Mutex<Option<String>>,
     /// Process-local single-flight locks for dead-session recovery. The map
     /// stores weak values, so observing many historical sessions does not
     /// retain one allocation per session for the process lifetime.
@@ -4482,6 +4486,7 @@ impl NodeLogManager {
             #[cfg(all(test, celld_internal_tests))]
             recovery_gather_peak_bytes: std::sync::atomic::AtomicU64::new(0),
             predecessors_clean: std::sync::atomic::AtomicBool::new(false),
+            exited_predecessor: Mutex::new(None),
             recovery_locks: Mutex::new(BTreeMap::new()),
             gc_confirmed_empty: Mutex::new(std::collections::HashSet::new()),
             epoch_gc_due: Mutex::new(BTreeMap::new()),
@@ -4935,11 +4940,24 @@ impl NodeLogManager {
             // AT the step. A live lease is an error, not a skip: the
             // caller's claim must refuse and re-resolve to routing.
             let now = crate::ownership_store::now_ms();
+            // A live lease means the session can still be serving, unless
+            // its process is proven to have exited. The lease then names
+            // nobody: the record is fenced below exactly as an expired one
+            // is, and its expiry is never extended.
+            let exited = self.exited_predecessor.lock().unwrap().as_deref() == Some(dead);
             anyhow::ensure!(
-                wire.expires_ms <= now,
+                wire.expires_ms <= now || exited,
                 "refusing to fence {dead}: its lease is live again (expires in {}ms)",
                 wire.expires_ms.saturating_sub(now)
             );
+            if exited && wire.expires_ms > now {
+                info!(
+                    event = "predecessor_recovered_before_lease_expiry",
+                    dead,
+                    lease_remaining_ms = wire.expires_ms.saturating_sub(now),
+                    "recovering an exited predecessor without waiting for its lease"
+                );
+            }
             // No justification pin: the record is keyed by session, so a
             // revived process writes a NEW key and can never step this one.
             // The only concurrent writer is a rival recoverer, and every
@@ -5594,6 +5612,30 @@ impl NodeLogManager {
     /// is ordinary dead-session recovery under other keys.
     pub async fn recover_self(&self) -> anyhow::Result<()> {
         self.ensure_predecessors_recovered().await
+    }
+
+    /// Record that the process of `session` is proven to have exited, so
+    /// its recovery need not wait for its lease. Only a session of this
+    /// node qualifies: the proof is local to this node's data directory.
+    pub fn set_exited_predecessor(&self, session: &str) {
+        let own = session
+            .split_once('/')
+            .is_some_and(|(node, _)| node == self.node);
+        if own && session != self.session {
+            *self.exited_predecessor.lock().unwrap() = Some(session.to_string());
+        }
+    }
+
+    /// How long this node's predecessor session keeps a live lease, if it
+    /// does. A boot that was refused because of that lease retries then.
+    pub async fn predecessor_lease_remaining(&self) -> Option<std::time::Duration> {
+        let folded = read_record(&self.bucket, &self.node).await.ok()??;
+        if format!("{}/{}", self.node, folded.wire.generation) == self.session {
+            return None;
+        }
+        let now = crate::ownership_store::now_ms();
+        (folded.wire.expires_ms > now)
+            .then(|| std::time::Duration::from_millis(folded.wire.expires_ms - now))
     }
 
     /// Is the fleet tier serving acknowledgements?
