@@ -4,7 +4,11 @@
 # is the check that the built binary serves Workers, Durable Objects, KV, D1,
 # R2 and WebSockets, and that a cell keeps its state across a restart.
 #
-#   scripts/smoke.sh [path/to/celld]      default: target/lab/celld
+#   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
+#
+# The first path defaults to target/lab/celld. With a second path, the test
+# also checks an upgrade and a rollback: the previous binary writes state,
+# this binary reads and extends it, and the previous binary reads it again.
 #
 # Needs curl and esbuild (on PATH, or CELLD_ESBUILD). The WebSocket check
 # needs Node.js 22 or later and is skipped without it. The self-test makes
@@ -14,6 +18,11 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 celld=${1:-"$root/target/lab/celld"}
 celld=$(cd "$(dirname "$celld")" && pwd)/$(basename "$celld")
+previous=${2:-}
+if [ -n "$previous" ]; then
+  previous=$(cd "$(dirname "$previous")" && pwd)/$(basename "$previous")
+fi
+current=$celld
 port=${CELLD_SMOKE_PORT:-19876}
 base="http://127.0.0.1:$port"
 work=$(mktemp -d)
@@ -151,6 +160,46 @@ if command -v node >/dev/null &&
   echo "ok wsecho"
 else
   echo "skip wsecho: needs Node.js 22 or later"
+fi
+
+# State from the previous release must survive an upgrade and a rollback.
+# Each step is a new process, so each one restores the cells from the local
+# object store that the other version wrote.
+if [ -n "$previous" ]; then
+  rm -rf "$work/counter" "$work/d1"
+  celld=$previous
+  start counter
+  expect "previous writes" "{\"n\":2,\"url\":\"$base/?name=u\"}" \
+    "$(curl -fsS "$base/?name=u" >/dev/null && curl -fsS "$base/?name=u")"
+  stop
+  celld=$current
+  start counter
+  expect "upgrade reads" "{\"n\":3,\"url\":\"$base/?name=u\"}" "$(curl -fsS "$base/?name=u")"
+  stop
+  celld=$previous
+  start counter
+  expect "rollback reads" "{\"n\":4,\"url\":\"$base/?name=u\"}" "$(curl -fsS "$base/?name=u")"
+  stop
+
+  post() {
+    curl -fsS -o /dev/null -X POST -H 'content-type: application/json' \
+      --data '{"name":"a","message":"hi"}' "$base/"
+  }
+  celld=$previous
+  start d1
+  post
+  stop
+  celld=$current
+  start d1
+  expect "upgrade reads d1" '{"count":1}' "$(curl -fsS "$base/count")"
+  post
+  stop
+  celld=$previous
+  start d1
+  expect "rollback reads d1" '{"count":2}' "$(curl -fsS "$base/count")"
+  stop
+  celld=$current
+  echo "ok upgrade and rollback against $("$previous" --version 2>/dev/null | tail -1)"
 fi
 
 # Web Crypto, compression, HTMLRewriter, URLPattern, and the outbound HTTP

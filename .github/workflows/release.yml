@@ -121,7 +121,23 @@ jobs:
             --build-arg "CELLD_VERSION=$version" \
             --cache-from "type=registry,ref=$IMAGE:buildcache-amd64" \
             --cache-to "type=registry,ref=$IMAGE:buildcache-amd64,mode=max" \
+            --tag celld:candidate \
+            --load \
             .
+
+      # The binary inside the image is a separate build from the release
+      # assets, so it gets its own check.
+      - name: Smoke test the image binary
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          docker run --rm celld:candidate --version | grep -F "$version"
+          container=$(docker create celld:candidate)
+          docker cp "$container:/usr/local/bin/celld" "$RUNNER_TEMP/celld"
+          docker rm "$container"
+          npm install --no-save --prefix "$RUNNER_TEMP/esbuild" "esbuild@$ESBUILD_VERSION"
+          CELLD_ESBUILD="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" \
+            scripts/smoke.sh "$RUNNER_TEMP/celld"
 
   draft-release:
     name: Attest and draft the release
