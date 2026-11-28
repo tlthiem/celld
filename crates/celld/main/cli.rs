@@ -413,6 +413,9 @@ TUNING:
   CELLD_OPERATION_DEADLINE_MS     Non-restore operation deadline (default: 15000)
   CELLD_SHUTDOWN_REQUEST_GRACE_MS Time a running request has to finish after a
                                   shutdown handoff starts (default: 3000)
+  CELLD_SHUTDOWN_WS_LINGER_MS     Time a WebSocket that a shutdown handoff closed
+                                  keeps reading for frames its client sent before
+                                  it saw the close (default: 500; 0 reads none)
   CELLD_DEPLOY_QUIESCE_MS         Time a deployment move parks new requests
                                   behind running work (default: 2000; 0 parks
                                   until CELLD_DEPLOY_MAX_AGE_S)

@@ -526,6 +526,17 @@ when every node with that label is on that network: traffic inside the
 region is then not encrypted, and a node with the same label on another
 network is unreachable.
 
+A connection between two datacenters crosses devices that keep state: an
+ingress, a NAT, a firewall. Such a device can forget an idle connection, or
+lose it in a restart, without a reset in either direction. celld therefore
+does not trust an idle peer tunnel. A tunnel that sat idle for 2 seconds is
+asked a question before it carries a call, and a tunnel that does not
+answer within 500 ms is replaced. The establishment of a tunnel is abandoned
+after 4 seconds and tried again. Idle peer connections use TCP keepalive
+after 15 seconds. [`/state`](#feed-an-autoscaler) counts each case
+under `waits`, and the log names it (`peer_tunnel_dead`,
+`peer_tunnel_slow`, `peer_answer_slow`, `route_wait_slow`).
+
 Keep the internal listener private as before. In a container, do not
 publish its port. `--advertise` stays the internal address: nodes without a
 peer listener and the fleet members of an older version dial it.
@@ -652,12 +663,14 @@ A node with a region label or a peer listener also writes `region`,
 | `activation_waiting`, `restoring` | Cold activations that wait for or hold a permit |
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
+| `rebalance_stood_down` | Balancing moves that ended because a request arrived for the cell before a peer had it. The node served the request itself |
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
 | `swap_stand_downs` | Deployment moves that stopped because running work held the object longer than `CELLD_DEPLOY_QUIESCE_MS` |
 | `parked_expired` | Requests that waited `CELLD_OPERATION_DEADLINE_MS` for an object in transition and failed. A positive value means that a transition did not complete |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `mesh` | `region`: the region label. `peer_listener`: the advertised address and the key fingerprint. `durability_spread`: `setting`, `effective` (`any` or `region`), the `ensemble` with the region of each follower, `waiting_for_outside_follower`, and `fleet_proofs`, the batches acknowledged on follower disks. `tls_peers`: the nodes that publish a peer listener. `peer_tls`: counters of refused clients and certificates |
+| `waits` | Waits of calls that this node forwards to the owner of a cell. `route_over_1s`: requests that waited more than a second for a route, each with a `route_wait_slow` log line that names the transition of the cell. `tunnel_over_1s`, `tunnel_timed_out`: tunnel establishments that took more than a second, and the ones abandoned after 4 seconds and tried again. `owner_answer_over_1s`: calls whose owner took more than a second to answer (`peer_answer_slow`). `tunnel_probes`, `tunnel_probes_failed`: idle tunnels that were asked whether their path still works, and the ones that did not answer and were replaced (`peer_tunnel_dead`). `reads_resent`: read-only D1 and KV calls sent again after their owner was lost in flight. `tunnels_established`: tunnels opened |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
 
 A `live_empty` count that persists for more than 30 seconds means that
@@ -690,6 +703,17 @@ requests that already run:
   too. A new call to the cell waits for the successor. The running requests and alarm handlers
   have `CELLD_SHUTDOWN_REQUEST_GRACE_MS` (default 3000) to finish, and the
   cell is handed off when they do.
+- The close of a WebSocket is the closing handshake, not a cut. celld
+  sends the close frame and keeps reading until the client's close frame
+  arrives, for `CELLD_SHUTDOWN_WS_LINGER_MS` (default 500) at most. A
+  message that the client sent before it saw the close reaches the object,
+  and the cell is handed off after the object has handled it and the write
+  is durable. celld sends nothing after its close frame, so the client gets
+  no answer to these messages: after it reconnects, it must read the state
+  to learn which of its unanswered messages arrived. A cell that hibernates
+  when the handoff starts, and a cell that the handoff reaches after the
+  request grace, have their sockets cut: a message that crosses that close
+  is not read.
 - After the grace, celld cancels the work that still runs (the successor
   retries a cancelled alarm) and hands the cell off. A public request that
   still runs receives 503 with `Retry-After: 1`, `Connection: close`, and
@@ -713,6 +737,7 @@ is refused immediately.
 | --- | --- | --- |
 | `CELLD_SHUTDOWN_TOTAL_MS` | 40000 | The complete stop bound. The drain-token wait is 3/4 of it (30000) and the handoff no-progress interval is 5/8 (25000) |
 | `CELLD_SHUTDOWN_REQUEST_GRACE_MS` | 3000 | The time that running work has to finish after the handoff starts. Not more than the handoff no-progress interval |
+| `CELLD_SHUTDOWN_WS_LINGER_MS` | 500 | The time that a WebSocket closed by the handoff keeps reading for the messages its client sent before it saw the close. Not more than the request grace. `0`: read nothing after the close frame |
 | `CELLD_RELEASES` | 128 | Concurrent complete handoffs |
 | `CELLD_ACTIVATIONS` | see [table](#environment-variables) | Demand-driven restores and startup work |
 | `CELLD_READY_FLEET_GATE_MS` | 120000 | The first-readiness gate deadline; `0` disables the gate |
@@ -965,6 +990,7 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_DEPLOY_MAX_AGE_S` | Seconds before celld forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
 | `CELLD_DEPLOY_QUIESCE_MS` | Milliseconds that a deployment move keeps new requests waiting behind running work (default: 2000; 0 waits until the forced move) |
 | `CELLD_SHUTDOWN_REQUEST_GRACE_MS` | Milliseconds that running work has to finish after a shutdown handoff starts (default: 3000; 0 cancels at once) |
+| `CELLD_SHUTDOWN_WS_LINGER_MS` | Milliseconds that a WebSocket closed by a shutdown handoff keeps reading for messages its client sent before it saw the close (default: 500; 0 reads none) |
 | `CELLD_TTL_MS` | The node lease lifetime (default: 10000). See [lease lifetime](#lease-lifetime) |
 | `CELLD_RECOVER_OWN_LEASE` | `1`: a restarted node recovers its predecessor without waiting for the predecessor's lease, when the data directory lock proves that the predecessor exited. See [shut down and roll out a node](#shut-down-and-roll-out-a-node) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |

@@ -103,8 +103,9 @@ VERSITYGW=path/to/versitygw CELLD_UPSTREAM=path/to/celld-0.6.3 \
 `mesh` starts four nodes in two regions with TLS peer listeners and an
 internal address that nothing listens on. It checks routing over TLS, the
 peer port against clients without the fleet secret, the certificate checks,
-balancing and drain by region, the durability spread, and the loss of a
-region. `upgrade` rolls three nodes under load from upstream v0.6.3 to
+balancing and drain by region, WebSockets across a handoff, reads across the
+loss of their owner, the durability spread, the loss of a region, and a peer
+tunnel whose path died. `upgrade` rolls three nodes under load from upstream v0.6.3 to
 0.6.3-fc.1 to the current build, then enables the peer listeners node by
 node. The header of the script lists the settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
@@ -218,6 +219,258 @@ is not affected.
 
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
+
+### 0.6.3-fc.4
+
+Based on 0.6.3-fc.3. Three request-lifecycle patches. None changes a lease
+timing, a takeover rule, a bucket format or the peer protocol version, so a
+fleet rolls from fc.3 node by node. The scenario scripts are not part of the
+repository; the regression checks are, in `crates/logic/tests/` and in
+`scripts/fleet-test.sh mesh` (sections `sockets`, `reads`, `tunnel`).
+
+#### A WebSocket message that crossed the 1012 close was dropped
+
+**What happened.** A shutdown handoff put a close frame into the output
+queue of each socket and forgot the socket at once. Three things were lost
+with it:
+
+- A frame that the socket task had read and was still routing. The task
+  stops reading when it has written the close frame, and it dropped the
+  read with the frame in it. If the route answered first, the core no
+  longer knew the socket, parked the frame for the successor, and the
+  task failed it with `WebSocket owner moved off node`.
+- Every frame in the socket's receive buffer. The loop that waits for the
+  fleet drain token did not poll the socket tasks, so for that whole wait
+  (10 ms on a local bucket, a bucket round trip or more elsewhere) no frame
+  was read. The handoff then closed the socket with those frames unread.
+- Every frame the client sent before the close frame reached it. Between
+  two datacenters that is every frame of one network latency.
+
+The client had sent all of them on an open socket. Nothing told it that
+they went nowhere.
+
+**The patch.**
+
+- The close is the closing handshake of RFC 6455. The socket task writes
+  the close frame and keeps reading. A client answers a close frame with its
+  own, after everything it sent before, so each data frame that arrives
+  until then was sent on an open socket, and the task delivers it. The
+  client's close frame, the end of the stream, or
+  `CELLD_SHUTDOWN_WS_LINGER_MS` (default 500, at most the request grace)
+  ends the read. With `0` the task reads nothing after its close frame.
+- The core asks for this close (`CancelCellActivity.graceful`) and keeps
+  the cell resident until the shell reports each socket closed. A frame
+  routed in between is running work, so the final durability proof covers
+  what it wrote. When the request grace ends, the core cuts the sockets
+  that still linger, as it cancels a handler.
+- The task never ends the read while a frame is being routed.
+- A node that only relays a socket and shuts down sends the client its
+  close frame and then relays the client's frames up to the client's own
+  close frame, which it keeps: the owner sees the end of the stream, as
+  before. The client's direction of the relay is one future for the whole
+  relay now, so the bytes between a read and a write are not dropped.
+- The drain-token wait polls the socket tasks.
+
+celld sends nothing after its close frame, so the object's answers to the
+frames that crossed the close do not reach the client, and neither do the
+answers that were still behind the output gate when the close was written.
+The messages are stored. A client that counts acknowledgements must read the
+state after it reconnects.
+
+**Not changed.** A cell that hibernates when the handoff reaches it, and a
+balancing move of a hibernated cell, still cut the sockets: a frame that
+crosses that close is not read, because delivering it means waking the
+object on a node that is giving it away. A cell that the handoff reaches
+after the request grace is cut as well, as its handlers are cancelled.
+`CELLD_SHUTDOWN_REQUEST_GRACE_MS=0` cuts every socket at once. A forced
+deployment move still cuts the regular sockets it must close; a hibernatable
+socket stays open across a deployment and loses nothing. No close handler
+runs for a socket that a handoff closed, as before.
+
+**Verify.** One client sends a message every 25 ms on a hibernatable
+socket; its node gets SIGTERM after 2 s; the client reconnects through the
+other node and reads what the object stored.
+
+| single socket, SIGTERM | 0.6.3-fc.3 | this release |
+| --- | --- | --- |
+| runs | 50 | 60 |
+| runs that lost a message sent on the open socket | 16 | 0 |
+| messages sent on the open socket | 3,709 | 4,431 |
+| stored, answer not received | 4 | 37 |
+
+A rolling restart of two nodes under load (HTTP loops and three WebSocket
+editors that send every 300 ms), nine runs on 0.6.3-fc.3 and ten on this
+release:
+
+| rolling restart | 0.6.3-fc.3 | this release |
+| --- | --- | --- |
+| editor messages sent | 3,517 | 3,873 |
+| never answered and not stored | 16, in 7 of 9 runs | 0 |
+| failed `lb` requests | 0 | 0 |
+| WebSocket reconnect gap, quiet machine | 0.20 to 0.21 s | 0.21 to 0.25 s |
+| each node exits after, quiet machine | 0.12 to 0.45 s | 0.34 to 0.46 s |
+
+A cell with open sockets now leaves when their clients have answered the
+close: 20 to 120 ms later in these runs, and at most the linger.
+
+`scripts/fleet-test.sh mesh` (`sockets`) sends a message every 5 ms on a
+socket connected to the owner and on one relayed from the other region,
+stops the owner, then stops a relaying node, and requires each message sent
+on an open socket to be stored: 181 + 181 + 178 sent, none lost.
+`crates/logic/tests/lifecycle.rs` covers the core's rules and
+`crates/logic/tests/websocket_scan.rs` the relay's frame scanner.
+
+#### Calls to a cell in another region stalled
+
+**What was seen.** On a fleet in two datacenters, a request for a Durable
+Object owned in the other region sometimes got no answer. The proxy in
+front sent it again after 5 seconds, and the second request was answered in
+milliseconds. The node logged one line: the client had closed the
+connection. It happened on first requests after a start, a few times in a
+steady run, around a deployment and during a rolling restart.
+
+Two causes were found on a local fleet. The first request after a start did
+not stall there in 264 tries with 25 ms between the regions (slowest:
+315 ms), so nothing here claims that case.
+
+**A pooled tunnel whose path died without a reset.** A forwarded call goes
+through a pooled tunnel, a TCP connection through whatever sits between the
+sites. An ingress, a NAT or a firewall can forget an idle connection, or
+lose it in a restart, without a reset to either side. The tunnel looks
+open. A call written into it is never answered, and nothing bounded the
+wait: the caller waited until its own client gave up. The next call found
+no idle tunnel, opened one, and was answered at once. This matches every
+part of the report: only forwarded calls stall, a second attempt is fast,
+and the cases follow idle time, restarts and reconfigured ingresses. It is
+a deduction from the symptoms and a local reproduction, not a capture from
+the fleet.
+
+- A tunnel that sat idle for 2 seconds is asked before it carries a call:
+  a request with no cell scope, which the owner's tunnel service refuses
+  from the request head without a dispatch. Every release answers it,
+  v0.6.3 included. Silence for 500 ms drops the tunnel and every other idle
+  tunnel to that peer, and the call goes to a new one. No application
+  request has left the node, so this is safe for every call. A tunnel used
+  in the last 2 seconds is not asked.
+- The establishment of a tunnel (connection, TLS, upgrade answer) has a
+  deadline of 4 seconds. Only the connection and TLS had one. A call whose
+  establishment fails did not start, so it is dispatched again.
+- Peer connections use TCP keepalive after 15 seconds idle.
+
+This is a mitigation. A tunnel that carried a call less than 2 seconds ago
+and dies under the next one still holds that call: the request is on the
+wire, the owner may be running it, and celld does not send it again (a
+read-only D1 or KV call excepted, below, once the connection fails). Such a
+call now logs `peer_answer_slow` after one second.
+
+**A balancing move parked requests.** Balancing releases a hibernated cell
+and asks a peer to acquire it. A request that arrived for the cell in
+between waited until a peer had it: milliseconds usually, and up to
+`CELLD_OPERATION_DEADLINE_MS` when the chosen peer was leaving, had just
+restarted, or did not answer. During a rolling restart that is ordinary:
+the node that just took the cells of a stopping peer sees that peer with no
+cells and a live lease, and moves cells back to it. Locally, a WebSocket
+reconnect after a drain waited more than 3 seconds this way, with the same
+single log line. The record is released at that point, so the request now
+ends the move and takes the ordinary cold route: this node acquires the
+cell again, or finds the peer that did. `rebalance_stood_down` counts it.
+A drain is not changed: a leaving node cannot serve the request.
+
+**Diagnostics.** Each wait that passes one second logs one warning with
+its reason while it still waits, and counts in `/state` under `waits`:
+
+| event | counter | the wait |
+| --- | --- | --- |
+| `route_wait_slow`, `route_wait_ended` | `route_over_1s` | A request parked in the core. The line names the phase of the cell and the transition that holds it |
+| `peer_tunnel_slow` | `tunnel_over_1s`, `tunnel_timed_out` | The establishment of a tunnel |
+| `peer_answer_slow`, `peer_answer_ended` | `owner_answer_over_1s` | A forwarded call that the owner has not answered |
+| `peer_tunnel_dead` | `tunnel_probes`, `tunnel_probes_failed` | An idle tunnel that did not answer the question |
+
+If a forwarded call stalls again, these lines say where.
+
+**Verify.** Two regions, one node each, 12 ms each way between them. After
+3 seconds idle, every open connection to one node's peer listener goes
+silent, then 22 requests arrive for cells of that node (fetch, RPC with a
+D1 read, WebSocket upgrade, KV, D1), eight rounds:
+
+| idle tunnels on a dead path | 0.6.3-fc.3 | this release |
+| --- | --- | --- |
+| requests with no answer when the client gave up at 20 s (15 s for a WebSocket) | 64 of 176 | 0 |
+| slowest request | no answer | 698 ms |
+
+`scripts/fleet-test.sh mesh` (`tunnel`) does the same through a relay in
+front of a fifth node and requires each call to be answered in under 2
+seconds: 505 ms, 3 ms and 18 ms. `crates/logic/tests/lifecycle.rs` covers
+the balancing move.
+
+When both directions between two sites die at once, a write on the far side
+still waits once for the log tier to give up on its follower (about 1.7
+seconds, the existing backstop rule) before the bucket acknowledges it.
+That rule is not changed.
+
+#### Reads failed when their owner died
+
+**What happened.** A call that one node forwards to the owner of a cell and
+that fails after it left the node is never sent again, because the owner
+possibly ran it. A D1 query and a KV read are such calls: the database and
+the namespace are cells. When their owner was killed or restarted, the
+reads in flight reached the Worker as `D1_ERROR: remote RPC transport
+failed` and became 500s.
+
+**The patch.** A call that only reads may run twice. The bindings mark it,
+and the forwarding node then treats a transport failure after the send
+like a call that did not start: it waits, resolves the owner again, and
+sends the call again until `CELLD_OPERATION_DEADLINE_MS`. The call succeeds
+when the owner is back or another node has the cell.
+
+- D1: `prepare(...).first()`, `.all()`, `.raw()`, `.run()` and `batch()`
+  are marked when every statement is provably a read. `celld_logic::sql`
+  decides from the text: one `SELECT`, with or without a `WITH` clause, one
+  `EXPLAIN`, or one `PRAGMA` from a list of pragmas that only report, with
+  no value. Everything else is a write: a second statement, a `WITH` in
+  front of anything but `SELECT`, a changing keyword as a bare word, text
+  that ends inside a string or a comment, a pragma that is not listed.
+  `exec()` is never marked.
+- KV: `get`, `getWithMetadata` and `list`.
+- R2 needs nothing: a node reads the bucket itself, with no owner between.
+
+**Not changed.** Every write, `exec()`, and an application's own Durable
+Object `fetch` and RPC keep the old result: ambiguous, and given to the
+application. The mark is a symbol inside the runtime script, so application
+code cannot set it for its own RPC.
+
+**Verify.** `kill -9` one of two nodes under load and start it again after
+1 second, ten times:
+
+| kill -9, restart after 1 s, ten times | 0.6.3-fc.3 | this release |
+| --- | --- | --- |
+| `lb` requests | 68,182 | 91,885 |
+| failed `lb` requests | 32 | 6 |
+| of them D1 queries and KV gets | 23 | 0 |
+| of them writes (Durable Object, D1) | 6 | 6 |
+| of them an application's own RPC | 3 | 0 |
+
+The six that remain are four Durable Object writes and two D1 writes that
+were in flight. An application's own RPC can still fail this way; none was
+in flight at a kill in these ten runs. `crates/logic/tests/sql_read_only.rs` tests the classifier
+(comments, strings and quoted names that contain keywords, several
+statements, `WITH` in front of each kind of statement, each pragma form)
+and `crates/logic/tests/routing.rs` the retry rule. `scripts/fleet-test.sh
+mesh` (`reads`) kills the owner of the D1 database under eight loops of
+reads through another node and requires every read to be answered.
+
+#### New settings and fields
+
+| variable | default | effect |
+| --- | --- | --- |
+| `CELLD_SHUTDOWN_WS_LINGER_MS` | 500 | How long a WebSocket that a shutdown handoff closed keeps reading for the frames its client sent before it saw the close. At most the request grace. `0`: nothing is read after the close frame |
+
+`/state` has the object `waits` (`route_over_1s`, `tunnel_over_1s`,
+`tunnel_timed_out`, `owner_answer_over_1s`, `tunnel_probes`,
+`tunnel_probes_failed`, `reads_resent`, `tunnels_established`) and the
+counter `rebalance_stood_down`. New log events: `route_wait_slow`,
+`route_wait_ended`, `peer_tunnel_slow`, `peer_tunnel_dead`,
+`peer_answer_slow`, `peer_answer_ended`.
 
 ### 0.6.3-fc.3
 
