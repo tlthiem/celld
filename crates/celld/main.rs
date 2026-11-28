@@ -1014,6 +1014,84 @@ fn internal_rebalance_switch(paused: bool) -> HttpReply {
     response(StatusCode::OK, format!("{{\"rebalance_paused\":{paused}}}"))
 }
 
+/// The log levels in force: the tracing filter and the console level.
+fn log_level_response() -> HttpReply {
+    response(
+        StatusCode::OK,
+        serde_json::json!({
+            "filter": celld::log_control::filter(),
+            "console": celld::log_control::console_level().as_str(),
+        })
+        .to_string(),
+    )
+}
+
+/// `POST /log-level` with `{"filter": "...", "console": "..."}`. Either
+/// member may be absent. Both are checked before either applies, so a
+/// request that names one bad value changes nothing.
+async fn internal_log_level(request: Request<Incoming>) -> HttpReply {
+    let refuse = |message: String| {
+        response(
+            StatusCode::BAD_REQUEST,
+            serde_json::json!({ "error": message }).to_string(),
+        )
+    };
+    let body = match Limited::new(request.into_body(), MAX_LOG_LEVEL_BODY_BYTES)
+        .collect()
+        .await
+    {
+        Ok(body) => body.to_bytes(),
+        Err(_) => return refuse("the request body is too large or was cut off".to_string()),
+    };
+    let Ok(serde_json::Value::Object(settings)) = serde_json::from_slice(&body) else {
+        return refuse("send a JSON object with filter, console or both".to_string());
+    };
+    let text = |name: &str| match settings.get(name) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => Ok(Some(value.clone())),
+        Some(_) => Err(format!("{name} must be a string")),
+    };
+    let (filter, console) = match (text("filter"), text("console")) {
+        (Ok(filter), Ok(console)) => (filter, console),
+        (Err(message), _) | (_, Err(message)) => return refuse(message),
+    };
+    if filter.is_none() && console.is_none() {
+        return refuse("send filter, console or both".to_string());
+    }
+    if let Some(filter) = &filter {
+        if let Err(error) = celld::log_control::parse_filter(filter) {
+            return refuse(error.to_string());
+        }
+    }
+    let console = match console.as_deref().map(celld::log_control::ConsoleLevel::parse) {
+        Some(None) => {
+            return refuse("console must be off, error, warn, info or debug".to_string());
+        }
+        Some(Some(level)) => Some(level),
+        None => None,
+    };
+    if let Some(filter) = &filter {
+        if let Err(error) = celld::log_control::set_filter(filter) {
+            return response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                serde_json::json!({ "error": error.to_string() }).to_string(),
+            );
+        }
+    }
+    if let Some(level) = console {
+        celld::log_control::set_console_level(level);
+    }
+    // After the change, so the line is written under the new filter when it
+    // still allows INFO.
+    tracing::info!(
+        event = "log_level_changed",
+        filter = celld::log_control::filter().as_deref().unwrap_or(""),
+        console = celld::log_control::console_level().as_str(),
+        "log levels changed"
+    );
+    log_level_response()
+}
+
 async fn internal_reload(app: AppHandle) -> HttpReply {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let sent = app
@@ -1661,6 +1739,8 @@ const MAX_PEER_FORWARD_BODY_BYTES: usize = DEFAULT_MAX_REQUEST_BODY_BYTES + (1 <
 const MAX_PEER_PROTOCOL_BODY_BYTES: usize = 64 << 20;
 /// Control messages contain identifiers and counters, not application data.
 const MAX_PEER_CONTROL_BODY_BYTES: usize = 64 << 10;
+/// `POST /log-level` carries one filter and one level name.
+const MAX_LOG_LEVEL_BODY_BYTES: usize = 4 << 10;
 const INTERNAL_LOG_APPEND_PATH: &str = "/peer/log/append";
 /// A streamed body crosses the isolate boundary through a string-only error
 /// channel. Keep one private marker in that string so the HTTP entry point can
@@ -3097,6 +3177,11 @@ async fn handle_internal(
         "/rebalance/pause" | "/rebalance/resume" => {
             internal_rebalance_switch(path == "/rebalance/pause")
         }
+        "/log-level" if request.method() == hyper::Method::GET => log_level_response(),
+        "/log-level" if request.method() != hyper::Method::POST => {
+            response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
+        }
+        "/log-level" => internal_log_level(request).await,
         "/shutdown" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -3714,6 +3799,7 @@ const LOCAL_CACHE_PRUNE_PERIOD: std::time::Duration = std::time::Duration::from_
 
 fn main() -> anyhow::Result<()> {
     celld::env_vars::validate()?;
+    celld::log_control::set_console_level(celld::log_control::console_level_from_env()?);
     // Parse the telemetry group once, before any command or runtime work.
     // Its specialized values share the strict scalar parsers in env_vars.
     let telemetry_config = celld::telemetry::Config::from_env()?;
@@ -3758,9 +3844,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         // `celld dev` is an application-facing supervisor. Its default view
         // must stay concise even when the parent inherited a broad RUST_LOG;
         // --logs is the explicit opt-in to that diagnostic stream.
-        tracing_subscriber::EnvFilter::new("error")
+        "error".to_string()
     } else {
-        tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into())
+        // An unset or unparsable RUST_LOG selects `info`, as before. The
+        // text is kept beside the filter: `GET /log-level` reports it.
+        std::env::var("RUST_LOG")
+            .ok()
+            .filter(|filter| tracing_subscriber::EnvFilter::try_new(filter).is_ok())
+            .unwrap_or_else(|| "info".to_string())
     };
     let (log_sink, log_is_terminal): (Box<dyn std::io::Write + Send>, bool) =
         if action.stdout_is_data() {
@@ -3779,13 +3870,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         .lossy(true)
         .finish(log_sink);
     *LOG_GUARD.lock().unwrap() = Some(log_guard);
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_writer(log_writer)
         // The custom writer defeats fmt's own TTY detection, and journald
         // must not receive ANSI escapes.
         .with_ansi(log_is_terminal)
-        .with_env_filter(log_filter)
-        .init();
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_new(&log_filter)
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        // `POST /log-level` replaces the filter while the node runs.
+        .with_filter_reloading();
+    let reload = subscriber.reload_handle();
+    subscriber.init();
+    celld::log_control::install_filter(
+        Box::new(move |filter| reload.reload(filter).map_err(|error| error.to_string())),
+        log_filter,
+    );
     // After the subscriber, because this reports whether the allocator agreed
     // to return freed pages on a timer. A node without that thread holds
     // retention until a thread allocates again, so the operator has to be
