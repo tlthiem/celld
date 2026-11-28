@@ -147,7 +147,10 @@ async function hostileClients() {
   }
   for (const target of ["/peer/probe", "/peer/handoff", "/peer/log/append", "/peer/tunnel", "/runtime/__d1:x"]) {
     const response = await tlsRequest(port, "POST", target, { "content-length": "1048576" }, Buffer.alloc(1024 * 1024));
-    check(`TLS without credentials: POST ${target} with a 1 MiB body is refused (401)`, response.status === 401 && response.headers.connection === "close", `${response.status} ${response.error ?? ""}`);
+    // The node answers 401 and closes without reading the body, so a client still writing can see the
+    // reset before the response: both prove the refusal.
+    const refused = (response.status === 401 && response.headers.connection === "close") || (response.status === 0 && /ECONNRESET|EPIPE|socket hang up/.test(response.error ?? ""));
+    check(`TLS without credentials: POST ${target} with a 1 MiB body is refused (401 or reset)`, refused, `${response.status} ${response.error ?? ""}`);
   }
 
   const key = JSON.parse(await s3get(bucket, "fleet/peer-auth.json")).key;
