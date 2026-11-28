@@ -95,6 +95,11 @@ async function tlsRouting() {
   const d1read = await call(a1, "/d1");
   check("D1 write through b2, read through a1", d1.status === 200 && d1read.json?.ids.includes("tls"), `${d1.status} ${d1read.text}`);
 
+  // The operator commands reach a node through its peer listener too: the
+  // internal addresses are dead, so this one can only have used TLS.
+  const sql = celld(bin, ["d1", "execute", "fleet-test", "--command", "SELECT count(*) AS n FROM item", "--bucket", `s3://${bucket}`, "--json"], path.join(root, "scripts/fleet-test/worker"));
+  check("celld d1 execute reaches the database through a peer listener", sql.code === 0 && sql.out.includes('{"n":1}'), `exit ${sql.code} ${sql.out.split("\n").find((line) => line.startsWith("{")) ?? ""}`);
+
   // A body far above the 64 KiB head limit of the peer listener: the
   // request is forwarded b1 -> a1 inside a tunnel, and a1 sends the row to
   // its followers in one signed append.

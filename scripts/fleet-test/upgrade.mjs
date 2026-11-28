@@ -160,6 +160,16 @@ export async function run() {
     JSON.stringify(transports),
   );
 
+  // An operator command that runs beside node-1 inherits its settings.
+  const beside = celld(current, ["diagnose", "--bucket", `s3://${bucket}`, "--read-only", "--node-region", "lon"], undefined, { CELLD_PEER_TLS: "cross-region" });
+  const besideLines = beside.out.split("\n").filter((line) => line.includes("peer node-"));
+  check(
+    "celld diagnose beside a lon node: plain to lon, TLS to waw",
+    beside.code === 0 && besideLines.filter((line) => line.includes("transport=plain reachable=yes region=lon")).length === 2 &&
+      besideLines.filter((line) => line.includes("transport=tls fingerprint=match reachable=yes region=waw")).length === 1,
+    `exit ${beside.code}`,
+  );
+
   section("results");
   const mixed = nodeLog(fleet[0]).split("\n").filter((line) => line.includes("peer_transport_mixed")).length;
   check("the first node with a listener said which peers it still reaches without TLS", mixed >= 2, `${mixed} notes`);

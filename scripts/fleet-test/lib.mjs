@@ -226,8 +226,8 @@ export function stopAll() {
 }
 
 /** Run a celld subcommand to its end; returns { code, out }. */
-export function celld(bin, args, cwd) {
-  const result = spawnSync(bin, args, { env: baseEnv(), cwd, encoding: "utf8", timeout: 120_000 });
+export function celld(bin, args, cwd, env = {}) {
+  const result = spawnSync(bin, args, { env: { ...baseEnv(), ...env }, cwd, encoding: "utf8", timeout: 120_000 });
   return { code: result.status, out: `${result.stdout ?? ""}${result.stderr ?? ""}` };
 }
 

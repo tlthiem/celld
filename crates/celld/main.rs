@@ -3854,6 +3854,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 &settings.region,
                 managed_storage.as_ref(),
             )?;
+            // Fork: with a region label and CELLD_PEER_TLS=cross-region,
+            // diagnose reaches the nodes of that region as a node there does.
+            celld::mesh::install_operator(settings.node_region.clone())?;
             return fleet::diagnose(
                 &client,
                 peers,

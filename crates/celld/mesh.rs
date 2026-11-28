@@ -126,6 +126,27 @@ pub fn install_node(
     .map_err(|_| anyhow!("the node mesh settings are already installed"))
 }
 
+/// The settings of an operator command (`celld diagnose`, `celld d1`,
+/// `celld kv`, `celld queue`). It dials every peer listener, unless it runs
+/// beside a node and inherits that node's `CELLD_REGION` and
+/// `CELLD_PEER_TLS=cross-region`: then it reaches the nodes of that region
+/// at their internal addresses, as the node does.
+pub fn install_operator(region: Option<String>) -> anyhow::Result<()> {
+    let region = match region {
+        Some(region) => Some(region),
+        None => crate::env_vars::value("CELLD_REGION")?.map(|region| region.trim().to_string()),
+    };
+    let scope = match &region {
+        Some(_) => tls_scope_from_environment()?,
+        None => TlsScope::All,
+    };
+    if NODE.get().is_none() {
+        install_node(region, SpreadSetting::Auto, scope)?;
+    }
+    enable_tls_dialing();
+    Ok(())
+}
+
 pub fn validate_region(region: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         celld_logic::region::valid_label(region),

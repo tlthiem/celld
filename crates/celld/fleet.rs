@@ -370,7 +370,7 @@ async fn diagnose_checks(
     // Fork: probe a node through its TLS peer listener when its lease
     // publishes one, with the certificate checks a fleet node applies.
     let key = crate::peer_auth::load_existing(bucket).await?;
-    crate::mesh::enable_tls_dialing();
+    crate::mesh::install_operator(None)?;
     crate::mesh::install_fleet_key(&key);
     let http = crate::mesh::peer_client_builder()
         .connect_timeout(Duration::from_secs(3))
@@ -405,7 +405,7 @@ async fn diagnose_checks(
         };
         let region = node.region.as_deref().unwrap_or("none");
         let tls = crate::mesh::route(&node.node);
-        if node.peer_addr.is_some() && tls.is_none() {
+        if node.peer_addr.is_some() && !crate::mesh::publishes_listener(&node.node) {
             failures += 1;
             out.row(&Check::fail(
                 format!("peer {peer}"),

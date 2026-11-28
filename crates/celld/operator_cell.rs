@@ -73,7 +73,7 @@ impl Reachable {
         let bucket = crate::fleet::bucket_client(fleet.bucket, fleet.endpoint, fleet.region)?;
         // Fork: an operator command reaches a node through its TLS peer
         // listener when the lease publishes one.
-        crate::mesh::enable_tls_dialing();
+        crate::mesh::install_operator(None)?;
         let nodes = live_nodes(&bucket, fleet.unsafe_public_advertise, subject.source).await?;
         // The same secret and the same source shape `celld diagnose` uses.
         let key = crate::peer_auth::load_existing(&bucket).await?;

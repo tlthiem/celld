@@ -848,7 +848,11 @@ names the transport of the probe and the region label: `transport=plain`
 for the internal address, or `transport=tls` for the peer listener with
 `fingerprint=match` when the node presented the key that its lease
 publishes. The command dials the peer listener of every node that has one,
-so run it where the advertised peer addresses are reachable. Each node line
+so run it where the advertised peer addresses are reachable. `celld d1`,
+`celld kv`, and `celld queue` reach a node the same way. With
+`CELLD_REGION` and `CELLD_PEER_TLS=cross-region` in its environment, as
+beside a node that has them, a command reaches the nodes of that region at
+their internal addresses. Each node line
 shows `restoring`, the cold activations in progress. During a rolling
 update, wait for `restoring=0` on every node before you restart the next.
 

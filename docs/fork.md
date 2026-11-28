@@ -340,7 +340,8 @@ every node to fc.2 first, and enable listeners and labels afterwards.
 numbers are from one run and show the size of each effect:
 
 - **TLS.** Four nodes whose internal addresses lead nowhere served every
-  cell through every node, D1 across regions, and a 1 MiB row.
+  cell through every node, D1 across regions, a 1 MiB row, and
+  `celld d1 execute`.
 - **A stranger.** Plain HTTP and TLS 1.2 got no response. Without
   credentials, every operator path answered 404 and every peer route 401,
   with a 1 MiB body unread. With the fleet secret, a replay, a signature 60
@@ -365,11 +366,12 @@ numbers are from one run and show the size of each effect:
   while the bucket was frozen. Then both nodes of the region were killed.
   The other region served every cell 9.5 seconds later, with all 251 writes
   and all 37 acknowledged D1 writes.
-- **Rolling upgrade.** Three nodes under load, 240 to 340 requests for each
-  roll, three runs. v0.6.3 restarted with v0.6.3: 1, 0, and 0 failed
-  requests. v0.6.3 to fc.1: 1, 0, and 1, each from a v0.6.3 node that does
-  not retry a call to a stopping owner. fc.1 to this build, peer listeners
-  and labels enabled node by node, this build restarted with itself, and
+- **Rolling upgrade.** Three nodes under load, 240 to 400 requests for each
+  roll, four runs. v0.6.3 restarted with v0.6.3: 1, 0, 0, and 1 failed
+  requests. v0.6.3 to fc.1: 1, 0, 1, and 1. Each failure was a 500
+  (`durability unproven` or `DurableObjectRoutingError`) while v0.6.3 nodes
+  were still in the fleet. fc.1 to this build, peer listeners and labels
+  enabled node by node, this build restarted with itself, and
   `CELLD_PEER_TLS=cross-region` enabled node by node: 0 in every run. Every
   acknowledged write was read back after each roll.
 
