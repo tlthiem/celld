@@ -2,7 +2,8 @@
 # End-to-end smoke test: run example projects on `celld dev` and check their
 # responses. The public source has no unit tests (see docs/fork.md), so this
 # is the check that the built binary serves Workers, Durable Objects, KV, D1,
-# R2 and WebSockets, and that a cell keeps its state across a restart.
+# R2 and WebSockets, that a cell keeps its state across a restart, and that
+# `celld dev` rebuilds after an edit.
 #
 #   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
 #
@@ -27,6 +28,7 @@ port=${CELLD_SMOKE_PORT:-19876}
 base="http://127.0.0.1:$port"
 work=$(mktemp -d)
 pid=""
+watch="--no-watch"
 
 stop() {
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
@@ -64,7 +66,8 @@ start() {
       cp -R "$root/examples/$example" "$work/$example"
     fi
   fi
-  "$celld" dev "$work/$example" --port "$port" --no-watch --logs \
+  # shellcheck disable=SC2086
+  "$celld" dev "$work/$example" --port "$port" $watch --logs \
     >>"$work/$example.log" 2>&1 &
   pid=$!
   for _ in $(seq 1 240); do
@@ -85,9 +88,21 @@ expect() {
 
 "$celld" --version
 
+# With the watcher on, an edit to the source reaches the running node.
+watch=""
 start hello
 expect "body" "Hello from cells! url=$base/x" "$(curl -fsS "$base/x")"
+sed 's/Hello from cells!/Hello after edit!/' "$work/hello/index.js" >"$work/hello.js"
+cp "$work/hello.js" "$work/hello/index.js"
+got=""
+for _ in $(seq 1 240); do
+  got=$(curl -s "$base/x" || true)
+  [ "$got" = "Hello after edit! url=$base/x" ] && break
+  sleep 0.25
+done
+expect "body after edit" "Hello after edit! url=$base/x" "$got"
 stop
+watch="--no-watch"
 echo "ok hello"
 
 start webapi
