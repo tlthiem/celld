@@ -177,6 +177,39 @@ else
   echo "skip wsecho: needs Node.js 22 or later"
 fi
 
+# One request awaits a promise that another request of its isolate created
+# (0.6.3-fc.5). The creator answers as soon as the promise settles; the
+# operation that the waiter starts next must still reach the waiter. One
+# isolate, so that both requests share the module.
+export CELLD_MAX_STATELESS_ISOLATES=1 CELLD_HANDLER_IDLE_MS=2000
+start shared
+for kind in rpc fetch timer; do
+  curl -fsS -o /dev/null "$base/reset"
+  curl -s -o /dev/null "$base/creator?hold=300" &
+  creator=$!
+  sleep 0.1
+  expect "waiter, then $kind" "waiter done $kind" \
+    "$(curl -s -m 10 "$base/waiter?kind=$kind&ms=400" || echo "no answer in 10 s")"
+  wait "$creator"
+done
+# The creator is cancelled before the promise settles: its client hangs up.
+# Nothing answers a waiter then. It fails at CELLD_HANDLER_IDLE_MS with the
+# reason, the wait is logged while it lasts, and the next request finds a
+# new isolate with a new module.
+curl -fsS -o /dev/null "$base/reset"
+curl -s -m 0.3 -o /dev/null "$base/creator?hold=5000" || true
+got=$(curl -s -m 10 -o "$work/shared.body" -w '%{http_code}' "$base/waiter?kind=none" || true)
+expect "waiter of a cancelled creator" "500" "$got"
+grep -q "CELLD_HANDLER_IDLE_MS" "$work/shared.body" ||
+  fail "the 500 does not name the reason: $(cat "$work/shared.body")"
+grep -q 'event="handler_wait_slow"' "$work/shared.log" ||
+  fail "no handler_wait_slow line while the request waited"
+expect "the next request, on a new isolate" "creator done" \
+  "$(curl -s -m 10 "$base/creator?hold=50")"
+stop
+unset CELLD_MAX_STATELESS_ISOLATES CELLD_HANDLER_IDLE_MS
+echo "ok shared"
+
 # State from the previous release must survive an upgrade and a rollback.
 # Each step is a new process, so each one restores the cells from the local
 # object store that the other version wrote.
