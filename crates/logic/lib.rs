@@ -32,6 +32,7 @@ pub mod region;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
+pub mod sql;
 pub mod sqlite;
 pub mod sweep;
 pub mod wake;
@@ -489,6 +490,11 @@ struct Cell {
     /// The shutdown drain already cancelled this cell's activity, at its
     /// nomination or when the request grace ended. It asks once.
     drain_cancelled: bool,
+    /// Fork: sockets the shutdown drain asked the shell to close in order.
+    /// Each one can still deliver a frame its client sent before it saw the
+    /// close, so the cell stays resident until the shell reports the socket
+    /// closed, or until the request grace cancels the cell.
+    closing_websockets: BTreeSet<WebSocketId>,
     /// The deadline now watching the requests parked on this cell, if any.
     parked_generation: Option<u64>,
     /// The queue deadline now watching this cell, if it is parked. A timer
@@ -629,6 +635,7 @@ impl Default for Cell {
             swap_deferred: false,
             swap_quiesce_generation: None,
             drain_cancelled: false,
+            closing_websockets: BTreeSet::new(),
             parked_generation: None,
             queued_generation: None,
             eviction_refused_mono_ms: None,
@@ -1054,6 +1061,44 @@ impl State {
     /// even when its residency looks unremarkable.
     pub fn host_websockets(&self) -> usize {
         self.cells.values().map(|cell| cell.websockets.len()).sum()
+    }
+
+    /// Fork: what a request for `id` would wait for right now, for the log
+    /// line of a request that has waited too long: the phase and the
+    /// transition that holds it.
+    pub fn wait_reason(&self, id: &str) -> String {
+        let Some(cell) = self.cells.get(id) else {
+            return "unknown cell".into();
+        };
+        let mut reason = phase_name(&cell.phase).to_string();
+        if cell.quiescing {
+            reason.push_str(if cell.swapping {
+                ", quiescing for a deployment"
+            } else {
+                ", quiescing for a handoff"
+            });
+        }
+        if cell.releasing.is_some() {
+            reason.push_str(", releasing ownership");
+        }
+        if cell.handoff {
+            reason.push_str(", balancing move");
+        }
+        if self.draining {
+            reason.push_str(", node draining");
+        }
+        if !self.node_authoritative() {
+            reason.push_str(", node holds no lease");
+        }
+        reason.push_str(&format!(", {} parked", cell.requests.len()));
+        reason
+    }
+
+    /// Sockets of this cell that a shutdown drain is closing in order.
+    pub fn closing_websockets(&self, id: &str) -> usize {
+        self.cells
+            .get(id)
+            .map_or(0, |cell| cell.closing_websockets.len())
     }
 
     /// Does this cell still hold that socket? False when the core declined
@@ -1911,6 +1956,14 @@ impl State {
         if spec.epoch > 1 {
             self.activity.advanced_epochs = self.activity.advanced_epochs.saturating_add(1);
         }
+    }
+
+    /// Whether a real caller waits on `cell`. An ownership-only handoff
+    /// request is a peer's bookkeeping, not a caller.
+    fn has_callers(&self, cell: &Cell) -> bool {
+        cell.requests
+            .iter()
+            .any(|request| !self.handoff_requests.contains(request))
     }
 
     /// Whether a cell takes the handoff path: the node is draining, or a
@@ -3753,6 +3806,32 @@ impl State {
                     });
                 }
             }
+            Phase::Adopting { op, .. }
+                if !self.draining && cell.handoff && !self.handoff_requests.contains(&request) =>
+            {
+                let op = *op;
+                // Fork: a request for a cell in a balancing move ends the
+                // move. The record is already released, and the shell is
+                // still asking peers to acquire it: that search ends within
+                // milliseconds when a peer takes the cell, and at the
+                // operation deadline when the chosen peer is leaving, has
+                // just restarted, or does not answer. Parked behind it, the
+                // request waited that long for a cell nobody was serving.
+                // It takes the ordinary cold route now: the owner read
+                // finds the peer that acquired the cell in the meantime, or
+                // an unowned record that this node acquires again. The
+                // search's late answer finds no adoption to complete.
+                self.cell_ops.remove(&op);
+                self.adopting_cells.remove(&id);
+                cell.handoff = false;
+                self.activity.rebalance_stood_down =
+                    self.activity.rebalance_stood_down.saturating_add(1);
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
+                cell.requests.insert(request);
+                self.request_cells.insert(request, id.clone());
+                self.watch_parked(&id, &mut cell, effects);
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+            }
             Phase::Dormant { .. } if self.handoff_requests.contains(&request) => {
                 // The ownership-only handoff is complete already. Keep the
                 // synthetic request pending just long enough for the executor
@@ -5029,8 +5108,19 @@ impl State {
         let hands_off = self.hands_off(&cell);
         let settled = matches!(result, Ok(CasOutcome::Applied))
             || (hands_off && matches!(result, Ok(CasOutcome::Rejected)));
-        let adoption =
-            (settled && hands_off && released_epoch.is_some()).then(|| self.cell_op(&id));
+        // Fork: a balancing move never keeps a caller waiting. A request
+        // that arrived while the release was in flight is demand for the
+        // cell, and the search for a successor can take as long as the
+        // operation deadline when the chosen peer is leaving or busy. The
+        // record is released, so the request takes the ordinary path below
+        // and this node, or whoever holds the record by then, serves it.
+        let wanted = !self.draining && cell.handoff && self.has_callers(&cell);
+        if wanted {
+            self.activity.rebalance_stood_down =
+                self.activity.rebalance_stood_down.saturating_add(1);
+        }
+        let adoption = (settled && hands_off && !wanted && released_epoch.is_some())
+            .then(|| self.cell_op(&id));
         self.releasing_cells.remove(&id);
         if adoption.is_some() {
             self.adopting_cells.insert(id.clone());
@@ -5466,6 +5556,7 @@ impl State {
                     websockets,
                     alarm,
                     keep_hibernatable: true,
+                    graceful: false,
                 });
                 continue;
             }
@@ -5654,6 +5745,9 @@ impl State {
             _ => None,
         };
         let websockets = cell.websockets.keys().copied().collect();
+        // The cut ends every orderly close: the shell closes each socket
+        // now and reports it, so nothing is left to wait for.
+        cell.closing_websockets.clear();
         self.cancel_cell_outputs(id, effects);
         effects.push(Effect::CancelCellActivity {
             cell: id.to_string(),
@@ -5661,6 +5755,7 @@ impl State {
             websockets,
             alarm,
             keep_hibernatable: false,
+            graceful: false,
         });
     }
 
@@ -6003,13 +6098,26 @@ impl State {
                 // socket whose cell goes idle before the grace ends. The
                 // effect also tells the shell that the cell entered the
                 // handoff cohort, whether or not it holds a socket.
-                let websockets = cell.websockets.keys().copied().collect();
+                //
+                // The close is orderly. A client keeps sending until it
+                // sees the close frame, and the shell has frames it read
+                // and did not route yet. Cut at once, those frames were
+                // read off the socket and never reached the object, and
+                // the client had no way to know. So the shell sends the
+                // close, delivers what the client sent before it saw that
+                // close, and reports the socket closed; the cell stays
+                // resident until every socket has reported, and its final
+                // durability proof then covers what those frames wrote.
+                // The request grace bounds the wait as it bounds a handler.
+                let websockets: Vec<WebSocketId> = cell.websockets.keys().copied().collect();
+                cell.closing_websockets = websockets.iter().copied().collect();
                 effects.push(Effect::CancelCellActivity {
                     cell: id.clone(),
                     requests: Vec::new(),
                     websockets,
                     alarm: None,
                     keep_hibernatable: false,
+                    graceful: true,
                 });
             }
             in_flight += 1;
@@ -6062,6 +6170,7 @@ impl State {
                 websockets,
                 alarm: None,
                 keep_hibernatable: false,
+                graceful: false,
             });
         }
         effects.push(Effect::ReleaseOwner {
@@ -6160,6 +6269,15 @@ impl State {
             return Err(EvictRefusal::AlarmImminent);
         }
         if self.is_active(id) {
+            return Err(EvictRefusal::CellActive);
+        }
+        // A socket in its orderly close can still deliver a frame. The
+        // drain pump comes back when the shell reports the socket closed.
+        if cell
+            .closing_websockets
+            .iter()
+            .any(|websocket| cell.websockets.contains_key(websocket))
+        {
             return Err(EvictRefusal::CellActive);
         }
         let Phase::Resident { epoch } = cell.phase else {
@@ -6815,6 +6933,7 @@ impl State {
     fn websocket_closed(&mut self, id: &str, websocket: WebSocketId, effects: &mut Vec<Effect>) {
         if let Some(cell) = self.cells.get_mut(id) {
             cell.websockets.remove(&websocket);
+            cell.closing_websockets.remove(&websocket);
         }
         self.shed_one(effects);
     }

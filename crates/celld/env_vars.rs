@@ -25,6 +25,32 @@ pub fn shutdown_request_grace_ms() -> anyhow::Result<u64> {
     Ok(grace.min(shutdown_timing()?.drain_no_progress_ms))
 }
 
+/// How long a socket that a shutdown handoff closes keeps reading for the
+/// frames its client sent before it saw the close frame.
+pub const DEFAULT_SHUTDOWN_WS_LINGER_MS: u64 = 500;
+
+/// The linger of an orderly WebSocket close in a shutdown handoff. Zero reads
+/// nothing after the close frame. The request grace bounds it from above,
+/// because the handoff cuts every socket when the grace ends.
+///
+/// A socket task reads this for each socket, so the value is parsed once. A
+/// value that does not parse falls back to the default here; startup has
+/// already refused it through `validate_websocket_close_linger`.
+pub fn websocket_close_linger() -> std::time::Duration {
+    static LINGER: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *LINGER.get_or_init(|| {
+        std::time::Duration::from_millis(
+            validate_websocket_close_linger().unwrap_or(DEFAULT_SHUTDOWN_WS_LINGER_MS),
+        )
+    })
+}
+
+/// Parse `CELLD_SHUTDOWN_WS_LINGER_MS`, so that startup refuses a bad value.
+pub fn validate_websocket_close_linger() -> anyhow::Result<u64> {
+    let linger = with_default("CELLD_SHUTDOWN_WS_LINGER_MS", DEFAULT_SHUTDOWN_WS_LINGER_MS)?;
+    Ok(linger.min(shutdown_request_grace_ms()?))
+}
+
 /// The quiesce window of a generation swap. Zero keeps a busy cell quiescing
 /// until `CELLD_DEPLOY_MAX_AGE_S`.
 pub fn deploy_quiesce_ms() -> anyhow::Result<u64> {

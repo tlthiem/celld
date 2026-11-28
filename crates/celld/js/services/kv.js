@@ -994,10 +994,19 @@ function kvService(host) {
       return this._namespace().getByName(this._cellName);
     }
 
+    // A call that only reads. A host with `readCall` may send it again when
+    // the namespace's owner is lost while the call is in flight.
+    _call(method, request) {
+      const stub = this._stub;
+      return host.readCall
+        ? host.readCall(stub, method, [request])
+        : stub[method](request);
+    }
+
     async _read(keys, options, withMetadata) {
       const { type } = __kvReadOptions(options);
       for (const key of keys) __kvCheckKey(key);
-      const rows = await this._stub.__kvGet({
+      const rows = await this._call("__kvGet", {
         keys,
         withMetadata,
         now: Date.now(),
@@ -1087,7 +1096,7 @@ function kvService(host) {
       const prefix = options && options.prefix ? String(options.prefix) : "";
       const limit = __kvListLimit(options && options.limit);
       const after = options && options.cursor ? __kvCursor.decode(String(options.cursor)) : "";
-      const page = await this._stub.__kvList({ prefix, limit, after, now: Date.now() });
+      const page = await this._call("__kvList", { prefix, limit, after, now: Date.now() });
       const keys = page.keys.map((entry) => {
         const key = { name: entry.name };
         if (entry.metadata !== null) key.metadata = JSON.parse(entry.metadata);

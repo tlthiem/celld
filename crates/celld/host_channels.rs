@@ -188,6 +188,11 @@ pub struct RpcCallReq {
     pub name: Option<String>,
     pub method: String,
     pub args: RpcData,
+    /// Fork: the binding that made the call proved that it only reads (a
+    /// D1 query of read-only statements, a KV `get` or `list`). Such a call
+    /// is sent again when its owner is lost while it is in flight. An
+    /// application's own RPC never sets this.
+    pub read_only: bool,
     pub reply: tokio::sync::oneshot::Sender<Result<RpcData>>,
 }
 pub(crate) static RPC_CALL_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<RpcCallReq>> =

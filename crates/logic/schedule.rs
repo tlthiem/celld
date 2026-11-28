@@ -75,6 +75,136 @@ enum WebSocketScanState {
     Stopped,
 }
 
+/// Fork: find the first Close frame in a WebSocket byte stream, in either
+/// direction.
+///
+/// A hop that has sent its own Close to a client keeps relaying what the
+/// client sent before it saw that Close, and stops at the client's answer.
+/// The client masks its frames, which `WebSocketCloseScanner` treats as the
+/// end of what it can follow, so this scanner reads the mask bit and skips
+/// the key. Payloads are skipped without buffering; this is not a protocol
+/// validator. A length the protocol forbids ends the scan: the caller then
+/// relays every byte, as it did before it scanned.
+#[derive(Debug, Default)]
+pub struct WebSocketFrameScanner {
+    state: WebSocketFrameScan,
+}
+
+#[derive(Debug, Default)]
+enum WebSocketFrameScan {
+    #[default]
+    Opcode,
+    Length,
+    ExtendedLength {
+        remaining: u8,
+        value: u64,
+        masked: bool,
+    },
+    MaskKey {
+        remaining: u8,
+        payload: u64,
+    },
+    Payload {
+        remaining: u64,
+    },
+    /// A Close frame started. Every later byte belongs to it or follows it.
+    Closed,
+    /// The stream left the protocol. Nothing more is known about it.
+    Lost,
+}
+
+impl WebSocketFrameScanner {
+    /// Observe the next bytes of the stream. Returns the offset in `bytes`
+    /// of the first byte of the first Close frame, once one has started:
+    /// zero for every call after the one that found it.
+    pub fn find_close(&mut self, bytes: &[u8]) -> Option<usize> {
+        use WebSocketFrameScan::*;
+        let mut offset = 0usize;
+        while offset < bytes.len() {
+            let byte = bytes[offset];
+            match &mut self.state {
+                Opcode => {
+                    if byte & 0x0f == 8 {
+                        self.state = Closed;
+                        return Some(offset);
+                    }
+                    self.state = Length;
+                }
+                Length => {
+                    let masked = byte & 0x80 != 0;
+                    self.state = match byte & 0x7f {
+                        126 => ExtendedLength {
+                            remaining: 2,
+                            value: 0,
+                            masked,
+                        },
+                        127 => ExtendedLength {
+                            remaining: 8,
+                            value: 0,
+                            masked,
+                        },
+                        length => Self::after_length(u64::from(length), masked),
+                    };
+                }
+                ExtendedLength {
+                    remaining,
+                    value,
+                    masked,
+                } => {
+                    // RFC 6455 limits extended lengths to 63 bits.
+                    if *remaining == 8 && byte & 0x80 != 0 {
+                        self.state = Lost;
+                        return None;
+                    }
+                    *value = (*value << 8) | u64::from(byte);
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.state = Self::after_length(*value, *masked);
+                    }
+                }
+                MaskKey { remaining, payload } => {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        self.state = if *payload == 0 {
+                            Opcode
+                        } else {
+                            Payload {
+                                remaining: *payload,
+                            }
+                        };
+                    }
+                }
+                Payload { remaining } => {
+                    let count = (*remaining).min((bytes.len() - offset) as u64);
+                    *remaining -= count;
+                    offset += count as usize;
+                    if *remaining == 0 {
+                        self.state = Opcode;
+                    }
+                    continue;
+                }
+                Closed => return Some(0),
+                Lost => return None,
+            }
+            offset += 1;
+        }
+        matches!(self.state, Closed).then_some(0)
+    }
+
+    fn after_length(payload: u64, masked: bool) -> WebSocketFrameScan {
+        if masked {
+            WebSocketFrameScan::MaskKey {
+                remaining: 4,
+                payload,
+            }
+        } else if payload == 0 {
+            WebSocketFrameScan::Opcode
+        } else {
+            WebSocketFrameScan::Payload { remaining: payload }
+        }
+    }
+}
+
 impl WebSocketCloseScanner {
     /// Observe bytes successfully written to the client, in stream order.
     pub fn observe(&mut self, mut bytes: &[u8]) {

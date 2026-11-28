@@ -6,8 +6,11 @@
 #   scripts/fleet-test.sh mesh      four nodes in two regions with TLS peer
 #                                   listeners: routing over TLS, a stranger on
 #                                   the peer port, certificate checks, region
-#                                   balancing, drain, the durability spread,
-#                                   and the loss of a whole region
+#                                   balancing, drain, WebSockets across a
+#                                   handoff, reads across the loss of their
+#                                   owner, the durability spread, the loss of
+#                                   a whole region, and a peer tunnel whose
+#                                   path died
 #   scripts/fleet-test.sh upgrade   rolling upgrade under load: upstream
 #                                   v0.6.3 -> 0.6.3-fc.1 -> this build, then
 #                                   the peer listener enabled node by node
@@ -22,7 +25,7 @@
 #                     temporary directory; it is kept)
 #   FLEET_TEST_PORT_BASE  first of 60 local ports (default: 19200)
 #   FLEET_TEST_ONLY   mesh only: a comma list of tls, hostile, certs,
-#                     balance, drain, spread, loss
+#                     balance, drain, sockets, reads, spread, loss, tunnel
 #
 # Needs Node.js 22 or later. The run takes about five minutes per mode. The
 # test stops processes with SIGSTOP and SIGKILL, so it runs on one machine

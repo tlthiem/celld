@@ -31,6 +31,23 @@ pub enum Attempt {
     /// The request was on the wire when the attempt failed. The owner may or
     /// may not have run it.
     Ambiguous,
+    /// Fork: the request was on the wire when the attempt failed, so the
+    /// owner may have run it, and running it again changes nothing: the
+    /// caller proved that it only reads (`crate::sql::read_only`, a KV
+    /// `get` or `list`). Whether it ran is then no question the caller can
+    /// ask, and the answer it lost is the answer the next owner gives.
+    Repeatable,
+}
+
+impl Attempt {
+    /// What a failed attempt of a call that only reads counts as. A failure
+    /// that leaves the outcome open is no reason to fail such a call.
+    pub fn of_read(self) -> Self {
+        match self {
+            Self::Ambiguous => Self::Repeatable,
+            other => other,
+        }
+    }
 }
 
 /// What a forwarder does after one failed attempt.
@@ -73,8 +90,10 @@ impl Dispatcher {
                 self.retried_not_owner = true;
                 true
             }
-            Attempt::NeverConnected if self.retried_never_connected => false,
-            Attempt::NeverConnected => {
+            Attempt::NeverConnected | Attempt::Repeatable if self.retried_never_connected => {
+                false
+            }
+            Attempt::NeverConnected | Attempt::Repeatable => {
                 self.retried_never_connected = true;
                 true
             }
@@ -84,8 +103,9 @@ impl Dispatcher {
     /// The complete policy for one failed attempt. `deadline_remaining_ms`
     /// is what is left of the operation deadline that bounds the request.
     ///
-    /// Only an attempt that provably did not start is ever sent again, so
-    /// waiting longer cannot run a handler twice. The deadline is the only
+    /// Only an attempt that provably did not start, or one that provably
+    /// only reads, is ever sent again, so waiting longer cannot run a
+    /// handler twice with any effect. The deadline is the only
     /// bound on an unreachable owner: a node that died keeps its lease for
     /// up to one lease lifetime, and failing the caller earlier turns a
     /// restart of one second into a burst of errors.
@@ -94,9 +114,16 @@ impl Dispatcher {
             Attempt::Ambiguous => Retry::Stop,
             Attempt::NotOwner if self.redispatch(attempt) => Retry::WaitForOwner,
             Attempt::NotOwner => Retry::Stop,
-            Attempt::NeverConnected if self.redispatch(attempt) => Retry::Redispatch,
-            Attempt::NeverConnected if deadline_remaining_ms > 0 => Retry::RedispatchAfterBackoff,
-            Attempt::NeverConnected => Retry::Stop,
+            // A read that may have run waits like a call that did not
+            // start: its owner is gone or going, and the next attempt
+            // reaches the restarted owner or the node that took the cell.
+            Attempt::NeverConnected | Attempt::Repeatable if self.redispatch(attempt) => {
+                Retry::Redispatch
+            }
+            Attempt::NeverConnected | Attempt::Repeatable if deadline_remaining_ms > 0 => {
+                Retry::RedispatchAfterBackoff
+            }
+            Attempt::NeverConnected | Attempt::Repeatable => Retry::Stop,
         }
     }
 }

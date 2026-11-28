@@ -1445,6 +1445,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         name,
         method,
         args,
+        read_only,
         reply,
     } = call;
     let result = async {
@@ -1514,7 +1515,13 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 // Classify failures before response decoding. An explicit stale
                 // owner ran nothing; a failed or truncated reply after execution
                 // remains ambiguous and cannot justify another RPC invocation.
+                //
+                // Fork: a call that only reads is the exception. Its owner
+                // may have run it, and running it again changes nothing,
+                // so a transport failure after the send waits for the next
+                // owner like a call that never started.
                 let attempt = match &response {
+                    Err(error) if read_only => Some(classify_remote_attempt(error).of_read()),
                     Err(error) => Some(classify_remote_attempt(error)),
                     Ok(response)
                         if response
@@ -1539,7 +1546,12 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                         .retry(&app, &scope, attempt, None, Some("rpc"))
                         .await
                     {
-                        RemoteRetryOutcome::Ready => continue,
+                        RemoteRetryOutcome::Ready => {
+                            if attempt == celld_logic::routing::Attempt::Repeatable {
+                                celld::waits::count(&celld::waits::READS_RESENT);
+                            }
+                            continue;
+                        }
                         RemoteRetryOutcome::Cancelled => {
                             unreachable!("RPC route waits have no cancel")
                         }
@@ -1563,12 +1575,35 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     "remote RPC failed with {}",
                     response.status()
                 );
-                let body = response
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("remote RPC body: {error}"))?
-                    .to_bytes();
+                let body = match response.into_body().collect().await {
+                    Ok(body) => body.to_bytes(),
+                    // The owner was lost while it answered. The answer of a
+                    // read is asked for again.
+                    Err(error) if read_only => {
+                        match dispatcher
+                            .retry(
+                                &app,
+                                &scope,
+                                celld_logic::routing::Attempt::Repeatable,
+                                None,
+                                Some("rpc"),
+                            )
+                            .await
+                        {
+                            RemoteRetryOutcome::Ready => {
+                                celld::waits::count(&celld::waits::READS_RESENT);
+                                continue;
+                            }
+                            RemoteRetryOutcome::Cancelled => {
+                                unreachable!("RPC route waits have no cancel")
+                            }
+                            RemoteRetryOutcome::Stop => {
+                                anyhow::bail!("remote RPC body: {error}")
+                            }
+                        }
+                    }
+                    Err(error) => anyhow::bail!("remote RPC body: {error}"),
+                };
                 return Ok(if expects_structured_response {
                     celld::js::RpcData::V8(body)
                 } else {
@@ -4433,6 +4468,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // restore, but a handshake that never completes provably ran nothing.
     let peer_http = celld::mesh::peer_client_builder()
         .connect_timeout(PEER_CONNECT_TIMEOUT)
+        // Fork: a peer connection that sits idle is checked by the kernel,
+        // so a path that died without a reset closes the connection instead
+        // of leaving it in a pool. Between two datacenters such a path is
+        // ordinary: a NAT or a firewall forgets an idle flow.
+        .tcp_keepalive(PEER_TCP_KEEPALIVE)
         // Nagle against delayed ACKs costs tens of milliseconds on every
         // multi-segment peer body. Peer requests are latency-bound, so the
         // socket must write eagerly.
@@ -5566,6 +5606,29 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     asset_calls.push(Box::pin(dispatch_asset_call(app.clone(), call)));
                 }
                 Some(_) = asset_calls.next(), if !asset_calls.is_empty() => {}
+                // Fork: the sockets keep running while this node waits for
+                // its turn to drain. They were not polled here, so for the
+                // whole wait no frame was read and none was written, and
+                // the frames that piled up in the socket were dropped
+                // unread when the handoff closed it.
+                socket = websocket_rx.recv() => {
+                    let Some(socket) = socket else {
+                        anyhow::bail!("WebSocket channel closed during shutdown pre-drain");
+                    };
+                    websockets.push(socket);
+                }
+                outbound = outbound_ws_rx.recv() => {
+                    let Some(outbound) = outbound else {
+                        anyhow::bail!("outbound WebSocket channel closed during shutdown pre-drain");
+                    };
+                    let app = app.clone();
+                    websockets.push(Box::pin(async move {
+                        if let Err(error) = outbound_websocket_task(app, outbound).await {
+                            eprintln!("celld outbound WebSocket failed: {error:#}");
+                        }
+                    }));
+                }
+                Some(_) = websockets.next(), if !websockets.is_empty() => {}
                 code = fence_rx.recv() => exit_flushed(code.unwrap_or(3)),
                 actor_exit = actor_exit_rx.recv() => {
                     let error = match actor_exit {
@@ -6052,7 +6115,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
 
 use celld::machine::{
     lease_ttl_ms_from_environment, local_cache_max_bytes_from_environment, random_node_session_id,
-    random_peer_key, DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT,
+    random_peer_key, DEFAULT_MAX_OUTBOUND_WEBSOCKETS, PEER_CONNECT_TIMEOUT, PEER_TCP_KEEPALIVE,
 };
 
 /// Signals cancellation when the connection handling this request goes away.

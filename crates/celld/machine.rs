@@ -97,6 +97,8 @@ pub const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// slow but live peer, short enough that a stale address does not hold a
 /// request for the kernel's own connect timeout.
 pub const PEER_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Fork: the idle time after which the kernel probes a peer connection.
+pub const PEER_TCP_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(15);
 
 pub fn lease_ttl_ms_from_environment() -> u64 {
     crate::env_vars::positive_or("CELLD_TTL_MS", 10_000).expect("validated CELLD_TTL_MS")

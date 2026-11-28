@@ -101,6 +101,7 @@ pub mod wake;
 pub mod wake_entry;
 pub mod wake_format;
 pub mod ws_client;
+pub mod waits;
 pub mod ws_registry;
 
 #[cfg(all(test, celld_internal_tests))]

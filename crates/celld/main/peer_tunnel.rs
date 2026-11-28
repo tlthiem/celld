@@ -347,25 +347,108 @@ pub(crate) struct Peer<'a> {
 /// Idle tunnels per (peer, kind). A sender goes back only after its response
 /// body reaches a clean end, so active replies do not consume the idle bound.
 /// A dropped or poisoned connection reports `is_closed` and is purged on scan.
-static TUNNELS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<TunnelSender>>>> =
+static TUNNELS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Vec<IdleTunnel>>>> =
     std::sync::OnceLock::new();
+/// An idle tunnel and the moment it went idle.
+type IdleTunnel = (TunnelSender, Instant);
 /// Completed idle tunnels count against this bound. Active calls own their
 /// senders outside the pool, so concurrency cannot evict a reusable tunnel.
 const TUNNEL_POOL_CAP: usize = 64;
 
-fn checkout(key: &str) -> Option<TunnelSender> {
+/// Take an idle tunnel, the most recently used first, with the time it has
+/// been idle.
+fn checkout(key: &str) -> Option<(TunnelSender, std::time::Duration)> {
     let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
     let senders = pool.get_mut(key)?;
-    senders.retain(|sender| !sender.is_closed());
-    let index = senders.iter().position(TunnelSender::is_ready)?;
-    Some(senders.swap_remove(index))
+    senders.retain(|(sender, _)| !sender.is_closed());
+    let index = senders.iter().rposition(|(sender, _)| sender.is_ready())?;
+    let (sender, parked) = senders.remove(index);
+    Some((sender, parked.elapsed()))
+}
+
+/// Drop the tunnels of `key` that have been idle long enough to need a
+/// probe.
+fn discard_idle(key: &str) {
+    let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
+    if let Some(senders) = pool.get_mut(key) {
+        senders.retain(|(_, parked)| parked.elapsed() < TUNNEL_PROBE_IDLE);
+    }
 }
 
 fn park(key: &str, sender: TunnelSender) {
     let mut pool = TUNNELS.get_or_init(Default::default).lock().unwrap();
     let senders = pool.entry(key.to_string()).or_default();
     if senders.len() < TUNNEL_POOL_CAP {
-        senders.push(sender);
+        senders.push((sender, Instant::now()));
+    }
+}
+
+/// Fork: a tunnel that sat idle this long is probed before it carries a
+/// call.
+///
+/// A pooled tunnel is a TCP connection through whatever sits between two
+/// datacenters: an ingress that routes by server name, a NAT, a firewall
+/// that keeps state. Any of them can forget an idle connection, or lose it
+/// in a restart, without a reset in either direction. The tunnel then looks
+/// open. A call written into it is never answered, nothing times out, and
+/// the caller waits until its own client gives up; the next call takes
+/// another tunnel and is answered at once. The call cannot be sent again
+/// after that wait, because nothing proves that the owner did not run it.
+///
+/// So the question is asked before the call: a request with no cell scope,
+/// which the owner's tunnel service refuses from its head without a
+/// dispatch (every release answers it, back to v0.6.3). An answer proves
+/// that the path works. Silence for [`TUNNEL_PROBE_DEADLINE`] drops the
+/// tunnel, and the call goes to a new one. No application request has left
+/// this node at that point.
+///
+/// A tunnel used within the last [`TUNNEL_PROBE_IDLE`] is not probed: its
+/// last answer is the proof. The probe costs one round trip, so a steady
+/// stream of calls pays nothing.
+const TUNNEL_PROBE_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+const TUNNEL_PROBE_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Ask an idle tunnel whether its path still works. Returns the tunnel when
+/// the owner answered and the tunnel can carry the next request.
+async fn probe(
+    mut sender: TunnelSender,
+    watch: &AnswerWatch<'_>,
+    idle: std::time::Duration,
+) -> Option<TunnelSender> {
+    let started = Instant::now();
+    let request = Request::builder()
+        .method("OPTIONS")
+        .uri("/")
+        .body(full_body(Bytes::new()))
+        .ok()?;
+    let answered = tokio::time::timeout(TUNNEL_PROBE_DEADLINE, async {
+        let response = sender.send_request(request).await.ok()?;
+        // The body must be read to its end, or the tunnel cannot carry
+        // another request.
+        http_body_util::Limited::new(response.into_body(), 4096)
+            .collect()
+            .await
+            .ok()?;
+        sender.ready().await.ok()
+    })
+    .await;
+    celld::waits::count(&celld::waits::TUNNEL_PROBES);
+    match answered {
+        Ok(Some(())) => Some(sender),
+        outcome => {
+            celld::waits::count(&celld::waits::TUNNEL_PROBES_FAILED);
+            tracing::warn!(
+                event = "peer_tunnel_dead",
+                peer = watch.peer,
+                kind = watch.kind,
+                scope = watch.scope,
+                idle_ms = idle.as_millis() as u64,
+                waited_ms = started.elapsed().as_millis() as u64,
+                cause = if outcome.is_err() { "no answer" } else { "failed" },
+                "an idle tunnel did not answer a probe; the call takes a new tunnel"
+            );
+            None
+        }
     }
 }
 
@@ -450,6 +533,7 @@ fn inner_request(
 async fn send_inner(
     peer: &Peer<'_>,
     kind: &'static str,
+    scope: &str,
     build: impl Fn(TunnelBody) -> anyhow::Result<Request<TunnelBody>>,
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
@@ -471,8 +555,30 @@ async fn send_inner(
     };
     let mut body = Some(body);
     let mut pooled_attempt_failed = false;
-    if let Some(sender) = checkout(&key) {
-        match send_on_tunnel(&key, sender, build(body.take().unwrap())?).await {
+    let watch = AnswerWatch {
+        peer: peer.node,
+        kind,
+        scope,
+    };
+    // An idle tunnel proves its path first, so a call never starts on a
+    // tunnel nobody has heard from.
+    let pooled = match checkout(&key) {
+        Some((sender, idle)) if idle < TUNNEL_PROBE_IDLE => Some(sender),
+        Some((sender, idle)) => {
+            let proven = probe(sender, &watch, idle).await;
+            if proven.is_none() {
+                // The other idle tunnels to this peer took the same path.
+                // One silent probe is the evidence for all of them: asking
+                // each in turn would cost this call one probe deadline per
+                // tunnel.
+                discard_idle(&key);
+            }
+            proven
+        }
+        None => None,
+    };
+    if let Some(sender) = pooled {
+        match send_on_tunnel(&key, sender, build(body.take().unwrap())?, &watch, true).await {
             Ok(response) => {
                 return Ok(response);
             }
@@ -485,7 +591,7 @@ async fn send_inner(
             }
         }
     }
-    let sender = match establish(peer, kind).await {
+    let sender = match establish_within_deadline(peer, kind, scope).await {
         Ok(sender) => sender,
         // The pooled attempt above may have written the request before it
         // failed, so only an establishment that was the first step of this
@@ -493,15 +599,110 @@ async fn send_inner(
         Err(error) if pooled_attempt_failed => return Err(error),
         Err(error) => return Err(error.context(TunnelNotEstablished)),
     };
-    send_on_tunnel(&key, sender, build(body.take().unwrap())?).await
+    send_on_tunnel(&key, sender, build(body.take().unwrap())?, &watch, false).await
+}
+
+/// Fork: the whole establishment has a deadline: the connection, the TLS
+/// handshake, the upgrade answer and the inner handshake.
+///
+/// The client's connect timeout covers the connection and TLS only. The
+/// upgrade answer had no bound: a peer that accepted the connection and did
+/// not answer (a listener whose accept loop is busy, an ingress that took
+/// the connection for a node that is not there yet) held the call until its
+/// caller gave up. No application request has left this node at that point,
+/// so the call is dispatched again, on a new connection, well inside the
+/// operation deadline.
+const ESTABLISH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
+async fn establish_within_deadline(
+    peer: &Peer<'_>,
+    kind: &'static str,
+    scope: &str,
+) -> anyhow::Result<TunnelSender> {
+    let started = Instant::now();
+    let established = tokio::time::timeout(ESTABLISH_DEADLINE, establish(peer, kind)).await;
+    let elapsed = started.elapsed();
+    let outcome = match &established {
+        Ok(Ok(_)) => "established",
+        Ok(Err(_)) => "failed",
+        Err(_) => "timed out",
+    };
+    if established.is_err() {
+        celld::waits::count(&celld::waits::TUNNEL_TIMED_OUT);
+    }
+    if elapsed >= celld::waits::SLOW {
+        celld::waits::count(&celld::waits::TUNNEL_SLOW);
+        tracing::warn!(
+            event = "peer_tunnel_slow",
+            peer = peer.node,
+            origin = %celld::mesh::origin(peer.node, peer.addr),
+            kind,
+            scope,
+            outcome,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "the tunnel to a peer took more than a second to establish"
+        );
+    }
+    match established {
+        Ok(Ok(sender)) => {
+            celld::waits::count(&celld::waits::TUNNELS_ESTABLISHED);
+            Ok(sender)
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(anyhow::anyhow!(
+            "tunnel establishment to {} took more than {}ms",
+            peer.node,
+            ESTABLISH_DEADLINE.as_millis()
+        )),
+    }
+}
+
+/// What the log line of a slow owner needs to say whose call it was.
+struct AnswerWatch<'a> {
+    peer: &'a str,
+    kind: &'static str,
+    scope: &'a str,
 }
 
 async fn send_on_tunnel(
     key: &str,
     mut sender: TunnelSender,
     request: Request<TunnelBody>,
+    watch: &AnswerWatch<'_>,
+    pooled: bool,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
-    let response = sender.send_request(request).await?;
+    // Fork: an owner that has not answered after a second is reported once,
+    // while the call still waits. The wait itself has no bound here: the
+    // request is on the wire, and the owner may be running it.
+    let started = Instant::now();
+    let answer = sender.send_request(request);
+    tokio::pin!(answer);
+    let response = match tokio::time::timeout(celld::waits::SLOW, &mut answer).await {
+        Ok(response) => response,
+        Err(_) => {
+            celld::waits::count(&celld::waits::OWNER_SLOW);
+            tracing::warn!(
+                event = "peer_answer_slow",
+                peer = watch.peer,
+                kind = watch.kind,
+                scope = watch.scope,
+                pooled,
+                "a forwarded call has waited more than a second for the owner's answer"
+            );
+            let response = answer.await;
+            tracing::warn!(
+                event = "peer_answer_ended",
+                peer = watch.peer,
+                kind = watch.kind,
+                scope = watch.scope,
+                pooled,
+                ok = response.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "the slow forwarded call was answered"
+            );
+            response
+        }
+    }?;
     let reusable =
         (response.status() != StatusCode::SWITCHING_PROTOCOLS).then(|| (key.to_string(), sender));
     Ok(response.map(|body| PooledResponseBody { body, reusable }))
@@ -562,6 +763,7 @@ pub(crate) async fn fetch(
     send_inner(
         peer,
         "do",
+        &control.scope,
         |body| inner_request(control, &url, &method, &headers, body),
         body,
     )
@@ -650,6 +852,7 @@ pub(crate) async fn rpc(
     send_inner(
         peer,
         "rpc",
+        scope,
         |body| {
             let mut inner = Request::builder()
                 .method("POST")
@@ -733,43 +936,116 @@ pub(crate) fn close_spliced_websockets() {
 
 /// Splice the upgraded client socket to the tunneled owner: the hop stops
 /// dispatching WebSocket frames and copies bytes until either side closes.
+///
+/// Fork: when this node's shutdown ends the relay, the hop sends the client
+/// a Close and then keeps relaying what the client sent before it saw that
+/// Close. It stops at the client's own Close, which answers the hop and is
+/// not for the owner, at the end of the stream, or after the linger. Ended
+/// at once, the relay dropped those frames: the client had sent them on an
+/// open socket, and the owner, which stays, never saw them.
 pub(crate) async fn splice<S>(client: S, parked: TunnelUpgradeClaim) -> anyhow::Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    use tokio::io::AsyncWriteExt;
+
     let upgrade = parked.into_upgrade();
     let inner = upgrade.await?;
     let inner = TokioIo::new(inner);
     let (mut client_read, mut client_write) = tokio::io::split(client);
     let (mut inner_read, mut inner_write) = tokio::io::split(inner);
     let mut drain = splice_drain().subscribe();
-    celld::asyncrt::select! {
-        _ = tokio::io::copy(&mut client_read, &mut inner_write) => {
+    let hop_closed = std::sync::atomic::AtomicBool::new(false);
+    // One future owns the client's direction for the whole splice, so the
+    // bytes it holds between a read and a write are never dropped while the
+    // relay still runs.
+    let client_to_owner = copy_client_to_owner(&mut client_read, &mut inner_write, &hop_closed);
+    let mut client_to_owner = std::pin::pin!(client_to_owner);
+    let linger = celld::asyncrt::select! {
+        _ = &mut client_to_owner => {
             // The client went away; the owner sees EOF through the tunnel
             // and runs its own close dispatch.
+            None
         }
         can_append_close = copy_owner_to_client(&mut inner_read, &mut client_write, &mut drain) => {
             // A second Close fails browser channels. An incomplete frame
             // would consume a synthetic Close as payload, so only append at
             // a frame boundary before the owner starts closing.
             if can_append_close {
-                let reason: &[u8] = if *drain.borrow() {
+                let draining = *drain.borrow();
+                let reason: &[u8] = if draining {
                     b"service restart"
                 } else {
                     b"owner unavailable"
                 };
-                let client = client_read.unsplit(client_write);
-                let mut ws = fastwebsockets::WebSocket::after_handshake(
-                    client,
-                    fastwebsockets::Role::Server,
-                );
-                let _ = ws
-                    .write_frame(fastwebsockets::Frame::close(1012, reason))
-                    .await;
+                // From here the client's Close answers this hop.
+                hop_closed.store(true, std::sync::atomic::Ordering::Release);
+                let frame = server_close_frame(1012, reason);
+                let written = client_write.write_all(&frame).await.is_ok()
+                    && client_write.flush().await.is_ok();
+                // An owner that is gone takes no more frames, so only a
+                // shutdown of this hop has anything left to relay.
+                (written && draining).then(celld::env_vars::websocket_close_linger)
+            } else {
+                None
             }
         }
+    };
+    if let Some(linger) = linger.filter(|linger| !linger.is_zero()) {
+        let _ = tokio::time::timeout(linger, &mut client_to_owner).await;
     }
     Ok(())
+}
+
+/// An unmasked Close frame, as a server sends it. `reason` is at most 123
+/// bytes, the limit of a control frame.
+fn server_close_frame(code: u16, reason: &[u8]) -> Vec<u8> {
+    debug_assert!(reason.len() <= 123);
+    let mut frame = Vec::with_capacity(4 + reason.len());
+    frame.push(0x88);
+    frame.push(2 + reason.len() as u8);
+    frame.extend_from_slice(&code.to_be_bytes());
+    frame.extend_from_slice(reason);
+    frame
+}
+
+/// Relay the client's bytes to the owner until the client stops, the owner
+/// stops taking them, or, once this hop has sent its own Close, the client
+/// answers it. That answer is withheld: the owner's socket then ends as it
+/// does when the hop goes away, and the frames before it have reached the
+/// owner in order.
+async fn copy_client_to_owner<R, W>(
+    client: &mut R,
+    owner: &mut W,
+    hop_closed: &std::sync::atomic::AtomicBool,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut scanner = celld_logic::schedule::WebSocketFrameScanner::default();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = match client.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => read,
+        };
+        // The scan runs from the first byte, so the frame boundaries are
+        // known when a shutdown starts. It decides nothing before that: a
+        // Close the client sends on its own goes to the owner like any frame.
+        let close_at = scanner.find_close(&buffer[..read]);
+        let forward = match close_at {
+            Some(at) if hop_closed.load(std::sync::atomic::Ordering::Acquire) => at,
+            _ => read,
+        };
+        if owner.write_all(&buffer[..forward]).await.is_err() || owner.flush().await.is_err() {
+            return;
+        }
+        if forward < read {
+            return;
+        }
+    }
 }
 
 /// Return whether owner EOF, a read error, or this node's shutdown leaves
