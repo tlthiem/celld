@@ -1,0 +1,593 @@
+// Apache-2.0 license. Added by the firecell fork of celld.
+
+//! Request lifecycle across a generation swap and a shutdown drain.
+//!
+//! These drive the pure decision core through its public events and answer
+//! its effects the way a healthy shell does, so each test states only the
+//! one thing that goes wrong: work that does not finish, an effect that is
+//! never answered, a clock that passes a deadline.
+
+use celld_logic::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+const PEER_PROTOCOL: u16 = 1;
+
+fn config() -> Config {
+    Config {
+        max_resident: 64,
+        max_activations: 16,
+        max_evictions: 4,
+        max_releases: 8,
+        max_outbound_websockets: 4,
+        ownership_on_evict: OwnershipOnEvict::Release,
+        require_node_lease: false,
+        peer_protocol: PEER_PROTOCOL,
+        operation_deadline_ms: Some(15_000),
+        swap_quiesce_ms: 2_000,
+        drain_grace_ms: 3_000,
+        owner_log_recovery_backoff_ms: 1_000,
+        owner_log_recovery_attempts: 3,
+        alarm_resident_ms: 0,
+        idle_evict_ms: None,
+        pressure: Default::default(),
+    }
+}
+
+/// A shell that answers every effect at once and successfully, except the
+/// kinds a test withholds.
+struct Sim {
+    state: State,
+    now: u64,
+    generation: u64,
+    next_request: RequestId,
+    timers: Vec<(u64, Timer)>,
+    routed: BTreeMap<RequestId, Result<Route, RequestError>>,
+    cancelled: Vec<(CellId, Vec<RequestId>, Vec<WebSocketId>)>,
+    durability_proofs: Vec<CellId>,
+    stops: Vec<(CellId, StopCause)>,
+    /// Effects of these kinds are recorded and left unanswered.
+    withhold_stop: bool,
+    withhold_restore: bool,
+    withheld_stops: Vec<OpId>,
+}
+
+impl Sim {
+    fn new(config: Config) -> Self {
+        Self {
+            state: State::new("node-a", config),
+            now: 1_000,
+            generation: 1,
+            next_request: 1,
+            timers: Vec::new(),
+            routed: BTreeMap::new(),
+            cancelled: Vec::new(),
+            durability_proofs: Vec::new(),
+            stops: Vec::new(),
+            withhold_stop: false,
+            withhold_restore: false,
+            withheld_stops: Vec::new(),
+        }
+    }
+
+    fn event(&mut self, event: Event) {
+        let mut queue = on_event(&mut self.state, event);
+        while !queue.is_empty() {
+            let mut next = Vec::new();
+            for effect in queue {
+                if let Some(answer) = self.answer(effect) {
+                    next.extend(on_event(&mut self.state, answer));
+                }
+            }
+            queue = next;
+        }
+    }
+
+    fn answer(&mut self, effect: Effect) -> Option<Event> {
+        match effect {
+            Effect::ScheduleTimer { timer, at_mono_ms } => {
+                self.timers.push((at_mono_ms, timer));
+                None
+            }
+            Effect::Complete { request, result } => {
+                self.routed.insert(request, result);
+                None
+            }
+            Effect::ReadOwner { op, .. } => Some(Event::OwnerRead {
+                op,
+                now_ms: self.now,
+                result: Ok(None),
+            }),
+            Effect::ReadCapacityPeers { op, .. } => Some(Event::CapacityPeersRead {
+                op,
+                now_ms: self.now,
+                result: Ok(Vec::new()),
+            }),
+            Effect::CasOwner { op, .. } => Some(Event::OwnerCasCompleted {
+                op,
+                result: Ok(CasOutcome::Applied),
+            }),
+            Effect::Restore { .. } if self.withhold_restore => None,
+            Effect::Restore { op, .. } => Some(Event::RestoreCompleted {
+                op,
+                result: Ok(RestoreOutcome {
+                    restored: false,
+                    alarm: None,
+                }),
+            }),
+            Effect::StartRuntime { op, .. } => Some(Event::RuntimeStarted {
+                op,
+                isolate: None,
+                generation: self.generation,
+                result: Ok(()),
+            }),
+            Effect::Publish { op, .. } => Some(Event::Published { op, result: Ok(()) }),
+            Effect::EnsureDurable { op, cell, .. } => {
+                self.durability_proofs.push(cell);
+                Some(Event::DurabilityChecked { op, result: Ok(()) })
+            }
+            Effect::StopRuntime {
+                op, cell, cause, ..
+            } => {
+                self.stops.push((cell, cause));
+                if self.withhold_stop {
+                    self.withheld_stops.push(op);
+                    None
+                } else {
+                    Some(Event::RuntimeStopped { op })
+                }
+            }
+            Effect::ReleaseOwner { op, .. } => Some(Event::OwnerReleased {
+                op,
+                result: Ok(CasOutcome::Applied),
+            }),
+            Effect::AdoptReleased {
+                op, released_epoch, ..
+            } => Some(Event::SuccessorAdopted {
+                op,
+                result: Ok(AdoptedCell {
+                    node: "node-b".into(),
+                    addr: "node-b:8081".into(),
+                    epoch: released_epoch + 1,
+                    peer_protocol: PEER_PROTOCOL,
+                }),
+            }),
+            Effect::CancelCellActivity {
+                cell,
+                requests,
+                websockets,
+                ..
+            } => {
+                self.cancelled.push((cell, requests, websockets));
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// Route one request and return its id. A parked request has no entry
+    /// in `routed` yet.
+    fn request(&mut self, cell: &str) -> RequestId {
+        let request = self.next_request;
+        self.next_request += 1;
+        self.event(Event::RequestAt {
+            request,
+            cell: cell.into(),
+            now_mono_ms: self.now,
+        });
+        request
+    }
+
+    fn finish(&mut self, request: RequestId) {
+        self.event(Event::ActivityFinished { request });
+    }
+
+    /// Activate `cell` and leave it resident and idle.
+    fn resident(&mut self, cell: &str) {
+        let request = self.request(cell);
+        assert_eq!(self.routed.get(&request), Some(&Ok(Route::Local)));
+        self.finish(request);
+        assert!(matches!(self.state.phase(cell), Some(Phase::Resident { .. })));
+    }
+
+    fn deploy(&mut self, max_age_ms: u64) {
+        self.generation += 1;
+        self.event(Event::GenerationChanged {
+            generation: self.generation,
+            now_mono_ms: self.now,
+            max_age_ms,
+            eager_classes: Vec::new(),
+        });
+    }
+
+    /// Move the clock and fire every timer that came due, in order.
+    fn advance(&mut self, ms: u64) {
+        let target = self.now + ms;
+        loop {
+            self.timers.sort_by_key(|(at, _)| *at);
+            let Some(index) = self.timers.iter().position(|(at, _)| *at <= target) else {
+                break;
+            };
+            let (at, timer) = self.timers.remove(index);
+            self.now = self.now.max(at);
+            self.event(Event::TimerFired {
+                timer,
+                now_ms: self.now,
+                now_mono_ms: self.now,
+            });
+        }
+        self.now = target;
+        // A load sample is the periodic event that lets the pumps see the
+        // clock, as it is in production.
+        self.event(Event::LoadSampled {
+            load: pressure::Load {
+                resident_cells: self.state.occupied(),
+                rss_bytes: 0,
+                in_use_bytes: 0,
+                cgroup_working_set_bytes: None,
+                cgroup_current_bytes: None,
+                container_reserved_bytes: 0,
+            },
+            now_mono_ms: self.now,
+        });
+    }
+
+    fn route(&self, request: RequestId) -> Option<&Result<Route, RequestError>> {
+        self.routed.get(&request)
+    }
+
+    fn cancelled_requests(&self, cell: &str) -> BTreeSet<RequestId> {
+        self.cancelled
+            .iter()
+            .filter(|(cancelled, _, _)| cancelled == cell)
+            .flat_map(|(_, requests, _)| requests.iter().copied())
+            .collect()
+    }
+}
+
+// ---- generation swap ----------------------------------------------------
+
+#[test]
+fn an_idle_cell_swaps_at_once_and_parks_nothing() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.deploy(60_000);
+    assert_eq!(sim.stops, vec![("Room:a".to_string(), StopCause::Swap)]);
+    assert_eq!(sim.state.cell_generation("Room:a"), Some(2));
+    let request = sim.request("Room:a");
+    assert_eq!(sim.route(request), Some(&Ok(Route::Local)));
+}
+
+#[test]
+fn hibernatable_socket_events_wait_for_the_swap_instead_of_starving_it() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.event(Event::WebSocketOpened {
+        cell: "Room:a".into(),
+        websocket: 7,
+        kind: WebSocketKind::Hibernatable,
+    });
+    // One message handler is running when the deployment arrives.
+    let running = sim.request("Room:a");
+    sim.deploy(60_000);
+    assert!(sim.stops.is_empty(), "the swap waits for the running handler");
+
+    // The next socket message and an HTTP request both arrive meanwhile.
+    let message = 100;
+    sim.event(Event::WebSocketRequestAt {
+        request: message,
+        cell: "Room:a".into(),
+        websocket: 7,
+        now_ms: sim.now,
+        now_mono_ms: sim.now,
+    });
+    let http = sim.request("Room:a");
+    assert_eq!(sim.route(message), None, "the message waits for the new runtime");
+    assert_eq!(sim.route(http), None);
+
+    // The handler finishes: nothing else holds the cell, so it swaps, and
+    // both waiters run on the new generation.
+    sim.finish(running);
+    assert_eq!(sim.stops, vec![("Room:a".to_string(), StopCause::Swap)]);
+    assert_eq!(sim.state.cell_generation("Room:a"), Some(2));
+    assert_eq!(sim.route(message), Some(&Ok(Route::Local)));
+    assert_eq!(sim.route(http), Some(&Ok(Route::Local)));
+    assert!(sim.state.holds_websocket("Room:a", 7), "the socket survives");
+}
+
+#[test]
+fn regular_socket_events_still_run_on_the_old_runtime_during_a_swap() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    sim.event(Event::WebSocketOpened {
+        cell: "Room:a".into(),
+        websocket: 7,
+        kind: WebSocketKind::Regular,
+    });
+    sim.deploy(60_000);
+    sim.event(Event::WebSocketRequestAt {
+        request: 100,
+        cell: "Room:a".into(),
+        websocket: 7,
+        now_ms: sim.now,
+        now_mono_ms: sim.now,
+    });
+    // A regular socket cannot outlive the isolate, so its events cannot
+    // wait for the next one.
+    assert_eq!(sim.route(100), Some(&Ok(Route::Local)));
+}
+
+#[test]
+fn a_swap_held_by_running_work_stands_down_after_the_quiesce_window() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    let long = sim.request("Room:a");
+    sim.deploy(60_000);
+    let parked = sim.request("Room:a");
+    assert_eq!(sim.route(parked), None);
+
+    sim.advance(1_999);
+    assert_eq!(sim.route(parked), None, "inside the window the request waits");
+    sim.advance(1);
+    assert_eq!(
+        sim.route(parked),
+        Some(&Ok(Route::Local)),
+        "past the window the request runs on the old runtime"
+    );
+    assert_eq!(sim.state.cell_generation("Room:a"), Some(1));
+    assert_eq!(sim.state.swapping(), 0);
+    assert_eq!(sim.state.presence_snapshot().activity.swap_stand_downs, 1);
+
+    // The cell is not nominated again while it is busy: a later request
+    // routes at once instead of parking for another window.
+    let later = sim.request("Room:a");
+    assert_eq!(sim.route(later), Some(&Ok(Route::Local)));
+    assert!(sim.stops.is_empty());
+
+    // The moment the cell is idle it swaps, with nothing parked.
+    sim.finish(parked);
+    sim.finish(later);
+    sim.finish(long);
+    assert_eq!(sim.stops, vec![("Room:a".to_string(), StopCause::Swap)]);
+    assert_eq!(sim.state.cell_generation("Room:a"), Some(2));
+}
+
+#[test]
+fn a_stood_down_swap_is_forced_at_the_maximum_age() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    let long = sim.request("Room:a");
+    sim.deploy(10_000);
+    sim.advance(2_000);
+    assert!(sim.cancelled.is_empty());
+    sim.advance(8_000);
+    assert_eq!(
+        sim.cancelled_requests("Room:a"),
+        BTreeSet::from([long]),
+        "the maximum age cancels the work that holds the cell"
+    );
+    // The shell aborts the handler, which ends its activity.
+    sim.event(Event::Cancel { request: long });
+    assert_eq!(sim.state.cell_generation("Room:a"), Some(2));
+}
+
+#[test]
+fn a_zero_quiesce_window_keeps_the_cell_quiescing_until_the_maximum_age() {
+    let mut sim = Sim::new(Config {
+        swap_quiesce_ms: 0,
+        ..config()
+    });
+    sim.resident("Room:a");
+    let _long = sim.request("Room:a");
+    sim.deploy(60_000);
+    let parked = sim.request("Room:a");
+    sim.advance(5_000);
+    assert_eq!(sim.route(parked), None);
+    assert_eq!(sim.state.swapping(), 1);
+}
+
+// ---- parked requests ----------------------------------------------------
+
+#[test]
+fn a_request_parked_behind_a_stuck_transition_fails_at_the_operation_deadline() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    // The swap's stop is never answered: a transition with no deadline of
+    // its own.
+    sim.withhold_stop = true;
+    sim.deploy(60_000);
+    assert_eq!(sim.withheld_stops.len(), 1);
+    let parked = sim.request("Room:a");
+    sim.advance(14_999);
+    assert_eq!(sim.route(parked), None);
+    sim.advance(1);
+    assert_eq!(sim.route(parked), Some(&Err(RequestError::NodeUnavailable)));
+    assert_eq!(sim.state.presence_snapshot().activity.parked_expired, 1);
+
+    // A request that parks later gets a deadline of its own.
+    let second = sim.request("Room:a");
+    sim.advance(14_999);
+    assert_eq!(sim.route(second), None);
+    sim.advance(1);
+    assert_eq!(sim.route(second), Some(&Err(RequestError::NodeUnavailable)));
+}
+
+#[test]
+fn a_request_waiting_for_a_cold_restore_is_not_failed_by_the_park_deadline() {
+    let mut sim = Sim::new(config());
+    sim.withhold_restore = true;
+    let cold = sim.request("Room:big");
+    assert!(matches!(
+        sim.state.phase("Room:big"),
+        Some(Phase::Restoring { .. })
+    ));
+    sim.advance(60_000);
+    assert_eq!(sim.route(cold), None, "a restore scales with the data");
+    assert_eq!(sim.state.presence_snapshot().activity.parked_expired, 0);
+}
+
+#[test]
+fn a_parked_request_that_is_answered_leaves_no_deadline_behind() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:a");
+    let running = sim.request("Room:a");
+    sim.deploy(60_000);
+    let parked = sim.request("Room:a");
+    sim.finish(running);
+    assert_eq!(sim.route(parked), Some(&Ok(Route::Local)));
+    sim.finish(parked);
+    // A new park episode long after the first must get a full deadline.
+    sim.advance(14_000);
+    sim.withhold_stop = true;
+    sim.deploy(60_000);
+    let second = sim.request("Room:a");
+    sim.advance(2_000);
+    assert_eq!(sim.route(second), None, "the first episode's timer is stale");
+    sim.advance(13_000);
+    assert_eq!(sim.route(second), Some(&Err(RequestError::NodeUnavailable)));
+}
+
+// ---- shutdown drain -----------------------------------------------------
+
+#[test]
+fn a_drain_hands_idle_cells_off_at_once_and_waits_for_running_work() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:idle");
+    sim.resident("Room:busy");
+    let running = sim.request("Room:busy");
+
+    sim.event(Event::ReleaseAll);
+    // The idle cell is already with its successor.
+    assert!(matches!(
+        sim.state.phase("Room:idle"),
+        Some(Phase::Remote { .. })
+    ));
+    assert_eq!(sim.state.handed_off(), 1);
+    // The busy cell quiesces, and its work is not cancelled.
+    assert!(matches!(
+        sim.state.phase("Room:busy"),
+        Some(Phase::Resident { .. })
+    ));
+    assert!(sim.cancelled_requests("Room:busy").is_empty());
+
+    // A new request for the busy cell waits for the successor.
+    let parked = sim.request("Room:busy");
+    assert_eq!(sim.route(parked), None);
+
+    // The work finishes inside the grace: the cell leaves, and the waiter
+    // is sent to the successor.
+    sim.finish(running);
+    assert_eq!(sim.state.handed_off(), 2);
+    assert!(matches!(sim.route(parked), Some(Ok(Route::Remote { node, .. })) if node == "node-b"));
+    assert!(sim.cancelled_requests("Room:busy").is_empty());
+}
+
+#[test]
+fn a_drain_cancels_work_that_outlives_the_request_grace() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:busy");
+    let running = sim.request("Room:busy");
+    sim.event(Event::ReleaseAll);
+    sim.advance(2_999);
+    assert!(sim.cancelled_requests("Room:busy").is_empty());
+    sim.advance(1);
+    assert_eq!(sim.cancelled_requests("Room:busy"), BTreeSet::from([running]));
+    // The shell aborts the handler; the cell can now leave.
+    sim.event(Event::Cancel { request: running });
+    assert_eq!(sim.state.handed_off(), 1);
+}
+
+#[test]
+fn a_drain_without_a_grace_cancels_at_nomination() {
+    let mut sim = Sim::new(Config {
+        drain_grace_ms: 0,
+        ..config()
+    });
+    sim.resident("Room:busy");
+    let running = sim.request("Room:busy");
+    sim.event(Event::ReleaseAll);
+    assert_eq!(sim.cancelled_requests("Room:busy"), BTreeSet::from([running]));
+}
+
+#[test]
+fn a_drain_closes_the_sockets_of_a_quiescing_cell_at_once() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:busy");
+    sim.event(Event::WebSocketOpened {
+        cell: "Room:busy".into(),
+        websocket: 7,
+        kind: WebSocketKind::Hibernatable,
+    });
+    let _running = sim.request("Room:busy");
+    sim.event(Event::ReleaseAll);
+    let sockets: Vec<WebSocketId> = sim
+        .cancelled
+        .iter()
+        .filter(|(cell, _, _)| cell == "Room:busy")
+        .flat_map(|(_, _, sockets)| sockets.iter().copied())
+        .collect();
+    assert_eq!(sockets, vec![7], "clients reconnect to the successor");
+    assert!(sim.cancelled_requests("Room:busy").is_empty());
+}
+
+#[test]
+fn an_output_gate_is_admitted_while_the_drain_waits_for_its_handler() {
+    let mut sim = Sim::new(config());
+    sim.resident("Room:busy");
+    let running = sim.request("Room:busy");
+    sim.event(Event::ReleaseAll);
+
+    // The handler makes an outbound call after a write: its gate must not
+    // queue behind the handoff that waits for this same handler.
+    sim.event(Event::GateRequestAt {
+        request: 200,
+        cell: "Room:busy".into(),
+        now_mono_ms: sim.now,
+    });
+    assert_eq!(sim.route(200), Some(&Ok(Route::Local)));
+    sim.finish(200);
+
+    // Past the grace the handler is cancelled, and no further gate is
+    // admitted for work nothing would cancel.
+    sim.advance(3_000);
+    assert_eq!(sim.cancelled_requests("Room:busy"), BTreeSet::from([running]));
+    sim.event(Event::GateRequestAt {
+        request: 201,
+        cell: "Room:busy".into(),
+        now_mono_ms: sim.now,
+    });
+    assert_eq!(sim.route(201), None);
+}
+
+#[test]
+fn a_cell_nominated_after_the_grace_is_cancelled_at_nomination() {
+    // One handoff permit, so the second cell is nominated only when the
+    // first has left, which is after the grace.
+    let mut sim = Sim::new(Config {
+        max_releases: 1,
+        ..config()
+    });
+    sim.resident("Room:a");
+    sim.resident("Room:b");
+    let on_a = sim.request("Room:a");
+    let on_b = sim.request("Room:b");
+    sim.event(Event::ReleaseAll);
+    sim.advance(3_000);
+    let first: Vec<RequestId> = sim
+        .cancelled
+        .iter()
+        .flat_map(|(_, requests, _)| requests.iter().copied())
+        .collect();
+    assert_eq!(first.len(), 1, "one cell holds the only permit");
+    let (first, second) = if first[0] == on_a {
+        (on_a, on_b)
+    } else {
+        (on_b, on_a)
+    };
+    sim.event(Event::Cancel { request: first });
+    let all: BTreeSet<RequestId> = sim
+        .cancelled
+        .iter()
+        .flat_map(|(_, requests, _)| requests.iter().copied())
+        .collect();
+    assert!(all.contains(&second), "the grace is over for every cell");
+}
