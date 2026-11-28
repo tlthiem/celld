@@ -254,9 +254,16 @@ in its log and in the `/reload` response.
 An inactive Durable Object runs the new deployment at its next activation.
 A resident one moves when no request, alarm handler, or regular WebSocket
 is active, and it keeps its storage and its hibernatable WebSockets. A
-request that arrives during the move waits for the new code. An outbound
-call from a request that already runs in the object does not wait, so that
-request can finish on the old code. After
+request that arrives during the move waits for the new code, and so does a
+message on a hibernatable WebSocket. An outbound call from a request that
+already runs in the object does not wait, so that request can finish on the
+old code.
+
+The wait has a bound. If running work still holds the object after
+`CELLD_DEPLOY_QUIESCE_MS` (default 2000), celld stops the move: the waiting
+requests run on the old code, and the object moves when it is next idle.
+`/state` counts these in `swap_stand_downs`. Set `0` to keep every new
+request waiting until the forced move. After
 `CELLD_DEPLOY_MAX_AGE_S` seconds (default 60; 0 forces at once), celld
 forces the move: it cancels the running work and closes regular WebSockets
 with code 1012, as Cloudflare does. During the move, a request on one
@@ -441,6 +448,8 @@ values are sampled every second.
 | `owned_cells`, `occupied`, `shedding` | Ownership, residency, and pressure shedding |
 | `handed_off`, `rebalanced`, `rebalance_failed` | Cells given to peers, the part balancing moved, and the balancing moves no peer took |
 | `remote_route_refreshes` | Cached routes that expired and started a new lookup. Normal lease renewal increases it |
+| `swap_stand_downs` | Deployment moves that stopped because running work held the object longer than `CELLD_DEPLOY_QUIESCE_MS` |
+| `parked_expired` | Requests that waited `CELLD_OPERATION_DEADLINE_MS` for an object in transition and failed. A positive value means that a transition did not complete |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
@@ -461,18 +470,41 @@ reports 503 during a drain and before a joining node settles.
 ## Shut down and roll out a node
 
 celld shuts down gracefully on SIGTERM or SIGINT. The health path reports
-503, new public requests receive 503 with the connection closed, and
-accepted requests finish. The node hands its cells off in batches: it
-cancels running alarms (the successor retries them), proves the data
-durable, publishes a final snapshot, and releases each ownership record to
-a peer. The peer keeps the cell dormant until a request arrives. A
-database larger than the durability deadline can upload (80 MiB at the
+503, and new public requests receive 503 with the connection closed and
+the header `x-celld-drain: refused`. The handoff does not wait for the
+requests that already run:
+
+- A cell with no running work is handed off immediately. The node proves
+  the data durable, publishes a final snapshot, and releases the ownership
+  record to a peer. The peer keeps the cell dormant until a request
+  arrives.
+- A cell with running work accepts no new work. Its WebSockets close with
+  code 1012, so the clients reconnect to the successor. A WebSocket that
+  the node only relays to a cell on another node closes with code 1012
+  too. A new call to the cell waits for the successor. The running requests and alarm handlers
+  have `CELLD_SHUTDOWN_REQUEST_GRACE_MS` (default 3000) to finish, and the
+  cell is handed off when they do.
+- After the grace, celld cancels the work that still runs (the successor
+  retries a cancelled alarm) and hands the cell off. A public request that
+  still runs receives 503 with `Retry-After: 1`, `Connection: close`, and
+  `x-celld-drain: cut`.
+
+A load balancer can send a `refused` request to another node with any
+method, because the request did not start. A `cut` request possibly ran in
+part, so send it again only if it is idempotent. Set
+`CELLD_SHUTDOWN_REQUEST_GRACE_MS=0` to cancel running work at the start of
+the handoff.
+
+A database larger than the durability deadline can upload (80 MiB at the
 default 10 seconds) hands off without the snapshot. Busy cells move first.
-`POST /shutdown` on the internal listener starts the same handoff.
+`POST /shutdown` on the internal listener starts the same handoff. When the
+handoff is complete, the node closes its listeners, so a peer that connects
+is refused immediately.
 
 | variable | default | effect |
 | --- | --- | --- |
 | `CELLD_SHUTDOWN_TOTAL_MS` | 40000 | The complete stop bound. The drain-token wait is 3/4 of it (30000) and the handoff no-progress interval is 5/8 (25000) |
+| `CELLD_SHUTDOWN_REQUEST_GRACE_MS` | 3000 | The time that running work has to finish after the handoff starts. Not more than the handoff no-progress interval |
 | `CELLD_RELEASES` | 128 | Concurrent complete handoffs |
 | `CELLD_ACTIVATIONS` | see [table](#environment-variables) | Demand-driven restores and startup work |
 | `CELLD_READY_FLEET_GATE_MS` | 120000 | The first-readiness gate deadline; `0` disables the gate |
@@ -498,11 +530,33 @@ A cut handoff can leave the log of the stopped process for its
 replacement to recover. Another process can replace a recovery that does
 not respond for 30 seconds.
 
+A process that restarts after a crash finds the lease of its predecessor
+still live, and it must recover the log of the predecessor before it takes
+its own lease. It waits until that lease expires, which is at most one
+`CELLD_TTL_MS`. With `CELLD_RECOVER_OWN_LEASE=1` it does not wait when the
+previous process on its data directory provably exited. Each process holds
+an exclusive lock on `session.lock` in `CELLD_WATCH` for its lifetime, and
+the kernel releases the lock when the process stops. A new process that
+gets the lock, and finds the session of its predecessor recorded for the
+same file and the same boot of the same machine, knows that the predecessor
+is gone. A copied directory, a different machine, or a lock that another
+process holds proves nothing, and the node waits as before. Set the
+variable only when `CELLD_WATCH` is a local directory of the machine and
+one supervisor starts the node. Do not set it when the directory is on a
+network filesystem.
+
 A remote call to a cell that is changing owner waits for the new owner,
 for at most `CELLD_OPERATION_DEADLINE_MS` (default 15000). celld retries
-only an attempt that provably did not start. An application must keep one
-stable operation ID when it retries an ambiguous fetch, RPC, D1, or
-service operation. A WebSocket client must reconnect.
+only an attempt that provably did not start: the owner refused the
+connection, the owner did not complete the peer handshake because it was
+starting or stopping, or the owner answered that it does not own the cell.
+celld retries these until the deadline, so a call succeeds when the owner
+restarts or when another node takes the cell over. A request that waits
+for a cell in transition also fails after the deadline, unless the cell is
+in a cold activation (a restore, the recovery of a stopped owner's log, or
+the activation queue), which takes as long as its data needs. An
+application must keep one stable operation ID when it retries an ambiguous
+fetch, RPC, D1, or service operation. A WebSocket client must reconnect.
 
 To roll out a new version, use the rolling update of your orchestrator:
 stop each node with SIGTERM, wait for its replacement to report healthy,
@@ -514,6 +568,26 @@ the ownership records. It cancels cold activations and uploads each
 stopped database first. If an upload fails, the next process uses normal
 recovery. The internal operator API is alpha and can change in any
 release, so keep operator tooling and celld releases together.
+
+### Lease lifetime
+
+`CELLD_TTL_MS` bounds how long the cells of a lost machine stay
+unavailable: no node takes a cell over before the lease of its owner
+expires, and a request for such a cell waits for that moment. A node renews
+its lease after one third of the lifetime. A renewal is one conditional
+write to the bucket, and a node whose renewal does not complete before the
+published expiry fences itself and exits.
+
+A shorter lifetime therefore needs a faster bucket. The complete renewal,
+with one retry, must fit in two thirds of the lifetime. As a rule, keep
+the slowest conditional write that the bucket shows (not the median) below
+one sixth of `CELLD_TTL_MS`: about 1600 ms at the default, and 500 ms at
+3000. A bucket in the same region or on the same network as the nodes can
+satisfy 3000. A bucket in another region, or one with multi-second tail
+latency, cannot, and every slow write then stops a healthy node. celld
+logs `lease_ttl_below_tested_floor` at startup for a value below 3000. Use
+the same value on every node. `RUST_LOG=celld=info` logs the duration of
+each renewal as `node_lease_attempt` with `elapsed_ms`.
 
 ## Upgrade notes
 
@@ -542,6 +616,10 @@ release, so keep operator tooling and celld releases together.
   failure on the owner of a forwarded Durable Object fetch can reach the
   caller as a 500 response. A v0.6.2 pair rejects the caller's `stub.fetch()`
   instead, as a local owner does. A rollback to v0.6.1 can also roll.
+- **v0.6.3 to v0.6.3-fc.1: rolling.** No bucket format or peer protocol
+  change. Until every node runs fc.1, a v0.6.3 node does not retry a call
+  to an owner that is starting or stopping. See
+  [the fork notes](fork.md#lifecycle).
 - **v0.6.2 to v0.6.3: rolling.** A v0.6.3 node no longer trusts the
   emSign ECC Root CA - G3 certificate or the eight compromised eMudhra
   intermediate CA certificates for outbound TLS, so upgrade each node
@@ -655,6 +733,10 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_ACTIVATIONS` | Concurrent cold-cell activations (default: 8 per CPU, at least 16, at most 128) |
 | `CELLD_DEPLOY_POLL_S` | The deployment pointer poll interval in seconds (default: 30) |
 | `CELLD_DEPLOY_MAX_AGE_S` | Seconds before celld forces a resident Durable Object onto a new deployment (default: 60; 0 forces at once) |
+| `CELLD_DEPLOY_QUIESCE_MS` | Milliseconds that a deployment move keeps new requests waiting behind running work (default: 2000; 0 waits until the forced move) |
+| `CELLD_SHUTDOWN_REQUEST_GRACE_MS` | Milliseconds that running work has to finish after a shutdown handoff starts (default: 3000; 0 cancels at once) |
+| `CELLD_TTL_MS` | The node lease lifetime (default: 10000). See [lease lifetime](#lease-lifetime) |
+| `CELLD_RECOVER_OWN_LEASE` | `1`: a restarted node recovers its predecessor without waiting for the predecessor's lease, when the data directory lock proves that the predecessor exited. See [shut down and roll out a node](#shut-down-and-roll-out-a-node) |
 | `CELLD_OPERATION_DEADLINE_MS` | The deadline for a non-restore operation (default: 15000) |
 | `CELLD_MAX_CELL_REQUESTS` | Concurrent fetch events for one Durable Object (default: 64) |
 | `CELLD_MAX_REQUEST_BODY_BYTES` | The body limit for a public Worker request or a direct Durable Object request (default: 1 GiB) |
