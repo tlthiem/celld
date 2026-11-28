@@ -119,6 +119,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Security](security.md)
 - [Telemetry](telemetry.md)
 - [Testing](testing.md)
+- [Fork notes and changelog](fork.md)
 - [WebAssembly](wasm.md)
 - [Python Workers](services/workers.md#python-workers)
 
@@ -142,18 +143,28 @@ the Cloudflare service.
 
 ## Install
 
+This is the fork at [tlthiem/celld](https://github.com/tlthiem/celld); see
+[the fork notes](fork.md). Each
+[release](https://github.com/tlthiem/celld/releases) carries the `celld`
+binary for Linux x86-64, Linux ARM64, and macOS ARM64:
+
 ```sh
-curl -fsSL https://celld.dev/install.sh | sh
+target=x86_64-unknown-linux-gnu  # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+curl -fsSL -o celld.gz \
+  "https://github.com/tlthiem/celld/releases/latest/download/celld-$target.gz"
+gunzip celld.gz
+install -m 755 celld ~/.local/bin/celld
 ```
 
-The installer downloads the `celld` binary. Replication runs inside the
-process, so a node needs no external replicator. If the installer tells
-you, add `~/.local/bin` to `PATH`. To install one exact release, set
-`CELLD_VERSION` to its tag, for example `v0.0.1`; to go back, run the
-installer again with the previous tag. Each
-[release](https://github.com/denoland/celld/releases) has a build
-attestation: verify a file with
-`gh attestation verify <asset> --repo denoland/celld`.
+Replication runs inside the process, so a node needs no external
+replicator. To install one exact release, replace `latest/download` with
+`download/TAG`, for example `download/v0.6.3-fc.1`; to go back, install the
+previous tag the same way. Each release has a build attestation: verify a
+file with `gh attestation verify <asset> --repo tlthiem/celld`. The
+installer at `celld.dev/install.sh` installs the upstream binary, not this
+fork.
+
+The release image is `ghcr.io/tlthiem/celld`, for Linux x86-64 and ARM64.
 
 ## Configure object storage
 
@@ -227,7 +238,7 @@ Install `esbuild` on `PATH` if the project contains Worker code. Then run
 `celld deploy` in a Wrangler project:
 
 ```sh
-git clone https://github.com/denoland/celld
+git clone https://github.com/tlthiem/celld
 cd celld/examples/counter
 celld deploy . \
   --bucket "$CELLD_BUCKET" \

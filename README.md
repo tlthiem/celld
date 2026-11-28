@@ -1,5 +1,15 @@
 # celld
 
+> **This repository is a fork of [denoland/celld](https://github.com/denoland/celld).**
+> celld was written by Deno Land Inc. and is licensed under Apache-2.0; see
+> [LICENSE](LICENSE) and [NOTICE](NOTICE). This fork carries patches and
+> dependency updates for the firecell platform and is
+> released as `0.6.3-fc.N` from
+> [tlthiem/celld](https://github.com/tlthiem/celld/releases), with the image
+> at `ghcr.io/tlthiem/celld`. It is not affiliated with or endorsed by Deno
+> Land Inc. [docs/fork.md](docs/fork.md) lists every difference from
+> upstream.
+
 Self-hosted, distributed **Durable Objects**.
 
 celld is an open-source daemon that runs a Cloudflare Workers application
@@ -9,9 +19,9 @@ Workflows, Cron Triggers, and static assets, deployed from the
 server with its own SQLite database. celld stores the long-term state in
 your S3-compatible, Google Cloud Storage, or Azure Blob Storage bucket.
 It needs no serving control plane or consensus service.
-An inactive cell costs almost nothing. Learn more at
-[celld.dev](https://celld.dev) or read the
-[documentation](https://celld.dev/docs).
+An inactive cell costs almost nothing. Read the
+[documentation](docs/README.md) in this repository. The upstream site,
+[celld.dev](https://celld.dev), describes the upstream releases.
 
 ## How it works
 
@@ -64,25 +74,29 @@ lists each gap in the services above.
 
 ## Install
 
-The installer downloads the `celld` binary (provenance is verifiable with
-`gh attestation verify`):
+Each [release](https://github.com/tlthiem/celld/releases) carries the `celld`
+binary for Linux x86-64, Linux ARM64, and macOS ARM64. Download the binary for
+your machine and put it on your `PATH`:
 
 ```sh
-curl -fsSL https://celld.dev/install.sh | sh
+target=x86_64-unknown-linux-gnu  # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+curl -fsSL -o celld.gz \
+  "https://github.com/tlthiem/celld/releases/latest/download/celld-$target.gz"
+gunzip celld.gz
+install -m 755 celld ~/.local/bin/celld
+celld --version
 ```
 
-Put `~/.local/bin` on your `PATH` if the installer asks you to.
+To install one exact release, replace `latest/download` with
+`download/TAG`, for example `download/v0.6.3-fc.1`. Each binary has a build
+attestation; verify the download before `gunzip` with
+`gh attestation verify celld.gz --repo tlthiem/celld`.
+
+The installer at `celld.dev/install.sh` installs the upstream binary, not
+this fork.
 
 Worker projects deployed with `celld deploy` need
 [esbuild](https://esbuild.github.io) on `PATH`; asset-only projects do not.
-
-The installer keeps each release under `~/.local/lib/celld/releases` and points
-one symlink at the current one. To remove celld, delete the symlink and the
-releases:
-
-```sh
-rm `which celld` && rm -rf ~/.local/lib/celld
-```
 
 ## Container
 
@@ -90,7 +104,7 @@ The release image contains the `celld` binary and is published for Linux
 x86-64 and ARM64:
 
 ```sh
-docker run --rm ghcr.io/denoland/celld --version
+docker run --rm ghcr.io/tlthiem/celld --version
 ```
 
 Persist the runtime's local state and pass the standard AWS credential
@@ -104,7 +118,7 @@ docker run --rm --network host \
   -e AWS_SESSION_TOKEN \
   -e CELLD_WATCH=/var/lib/celld/state \
   -v celld-state:/var/lib/celld \
-  ghcr.io/denoland/celld \
+  ghcr.io/tlthiem/celld \
   --bucket s3://my-cells-bucket \
   --endpoint https://ACCOUNT.r2.cloudflarestorage.com \
   --region auto \
@@ -381,19 +395,13 @@ is not necessary.
 
 ## Contributions
 
-Pull requests are disabled. Coding agents make it too easy to send a large,
-low-context change that costs maintainers more time than it saves. Thoughtful
-contributions are welcome; please understand the code, keep the patch focused,
-and respect the review time you are asking for.
+Open a pull request against `main` on
+[tlthiem/celld](https://github.com/tlthiem/celld). Keep the patch focused,
+and add a line for it to [docs/fork.md](docs/fork.md). A contribution is
+licensed under Apache-2.0, as the rest of the repository.
 
-Send a `git format-patch` attachment to [ry@deno.com](mailto:ry@deno.com).
-
-Contributor License Agreement: By emailing a patch, you certify that you have
-the right to submit it and assign to Deno Land Inc. all rights in the patch
-that you can assign. Where a right cannot be assigned, you grant Deno Land
-Inc. a perpetual, irrevocable, worldwide, royalty-free, transferable,
-sublicensable license to use, modify, combine, relicense, redistribute, or
-publish the patch, in whole or in part, with or without attribution.
+This fork does not send patches upstream, and upstream does not accept pull
+requests.
 
 ## License
 
