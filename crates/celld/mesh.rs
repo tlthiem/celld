@@ -17,28 +17,30 @@
 //!
 //! A node with `--peer-listen` serves the fleet-authenticated peer routes
 //! on a second listener that speaks TLS 1.3, and dials every peer that
-//! publishes one over TLS. The trust chain has no certificate authority:
+//! publishes one over TLS. The trust chain has no certificate authority, no
+//! system roots and no host name. It has two links, and both come from the
+//! bucket:
 //!
-//! - Each process creates a key pair and a self-signed certificate at
-//!   startup. The key never leaves memory.
-//! - The certificate carries a **fleet proof**: an HMAC under the fleet
-//!   secret (`fleet/peer-auth.json`) over the node id and the SHA-256 of the
-//!   certificate's SubjectPublicKeyInfo. A dialer recomputes it for the node
-//!   it means to reach and refuses a certificate without it, so only a
-//!   process that read the fleet secret from the bucket can answer as that
-//!   node, and the TLS handshake proves it holds the key.
-//! - The node publishes the SubjectPublicKeyInfo hash (`peer_cert_sha256`)
-//!   and its peer address (`peer_addr`) in its lease. A dialer compares the
-//!   presented key with that pin. A mismatch with a valid fleet proof is a
-//!   restarted process whose lease the dialer has not read again yet: the
-//!   connection is accepted and reported, never trusted on the pin alone.
+//! - **The fleet proof.** Each process creates a key pair and a self-signed
+//!   certificate at startup; the key never leaves memory. The certificate
+//!   carries an HMAC under the fleet secret (`fleet/peer-auth.json`) over
+//!   the node id and the SHA-256 of the certificate's SubjectPublicKeyInfo.
+//!   A dialer recomputes it for the node it means to reach and refuses a
+//!   certificate without it. So only a process that read the fleet secret
+//!   can answer as that node, and the handshake proves it holds the key.
+//! - **The lease fingerprint.** The node publishes the SubjectPublicKeyInfo
+//!   hash (`peer_spki_sha256`) and its peer address (`peer_addr`) in its
+//!   lease. While that lease is live, a dialer accepts only the published
+//!   key: a second process that answers under the node's id is refused, and
+//!   the dialer reads the lease again.
 //!
-//! The pin cannot be the only check. A restarting node serves seal and tail
-//! requests for its follower fragments before it installs its lease, so that
-//! a fleet that restarts together can recover acknowledged writes
-//! (guarantees.md, "The takeover recovery gate"). In that window the lease
-//! still holds the predecessor's pin, and a pin-only dialer would read every
-//! restarted follower as gone.
+//! The fingerprint cannot be the only link. A restarting node serves seal
+//! and tail requests for its follower fragments before it installs its
+//! lease, so that a fleet that restarts together can recover acknowledged
+//! writes (guarantees.md, "The takeover recovery gate"). In that window the
+//! lease still holds the fingerprint of the process that exited. Once that
+//! lease has expired it describes no running process, and a dialer accepts
+//! the node on its fleet proof alone.
 //!
 //! The lease `addr` stays the plain internal address for peers without a
 //! peer listener. The TLS route is chosen at dial time from the node id, so
@@ -96,6 +98,11 @@ pub fn region() -> Option<&'static str> {
     NODE.get().and_then(|node| node.region)
 }
 
+/// The label for a log field or a report: `none` without one.
+pub fn region_name() -> &'static str {
+    region().unwrap_or("none")
+}
+
 pub fn spread_setting() -> SpreadSetting {
     NODE.get().map_or(SpreadSetting::Auto, |node| node.spread)
 }
@@ -110,6 +117,82 @@ pub fn spread_from_environment() -> anyhow::Result<SpreadSetting> {
     }
 }
 
+// ── What `/state` reports about the durability spread ──────────────────────
+
+#[derive(Clone, Default)]
+struct SpreadStatus {
+    spread: &'static str,
+    ensemble: Vec<(String, Option<String>)>,
+    waiting_for_outside_follower: bool,
+}
+
+static SPREAD_STATUS: Mutex<Option<SpreadStatus>> = Mutex::new(None);
+static FLEET_PROOFS: AtomicU64 = AtomicU64::new(0);
+
+/// The log tier reports each ensemble decision here.
+pub fn report_spread(
+    spread: celld_logic::region::Spread,
+    ensemble: Vec<(String, Option<String>)>,
+    waiting_for_outside_follower: bool,
+) {
+    *SPREAD_STATUS.lock().unwrap() = Some(SpreadStatus {
+        spread: spread.name(),
+        ensemble,
+        waiting_for_outside_follower,
+    });
+}
+
+/// One batch was acknowledged on the followers' disks.
+pub fn count_fleet_proof() {
+    FLEET_PROOFS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The `mesh` object of `/state`.
+pub fn state_json() -> serde_json::Value {
+    let status = SPREAD_STATUS.lock().unwrap().clone().unwrap_or_default();
+    let peers: Vec<serde_json::Value> = {
+        let registry = registry().lock().unwrap();
+        let mut peers: Vec<_> = registry.by_node.values().cloned().collect();
+        peers.sort_by(|left, right| left.node.cmp(&right.node));
+        peers
+            .iter()
+            .map(|route| {
+                serde_json::json!({
+                    "node": route.node,
+                    "peer_addr": route.peer_addr,
+                    "peer_spki_sha256": route.spki_sha256,
+                    "transport": if tls_dialing() { "tls" } else { "plain" },
+                })
+            })
+            .collect()
+    };
+    serde_json::json!({
+        "region": region(),
+        "peer_listener": published().map(|(addr, fingerprint)| serde_json::json!({
+            "advertise": addr,
+            "spki_sha256": fingerprint,
+        })),
+        "durability_spread": {
+            "setting": spread_setting().name(),
+            "effective": if status.spread.is_empty() { "any" } else { status.spread },
+            "ensemble": status.ensemble.iter().map(|(node, region)| serde_json::json!({
+                "node": node,
+                "region": region,
+            })).collect::<Vec<_>>(),
+            "waiting_for_outside_follower": status.waiting_for_outside_follower,
+            "fleet_proofs": FLEET_PROOFS.load(Ordering::Relaxed),
+        },
+        "tls_peers": peers,
+        "peer_tls": {
+            "accepted_on_fleet_proof": STALE_ACCEPTS.load(Ordering::Relaxed),
+            "fingerprint_refusals": PIN_REFUSALS.load(Ordering::Relaxed),
+            "unauthenticated_refused": UNAUTHENTICATED.load(Ordering::Relaxed),
+            "handshakes_failed": HANDSHAKES_FAILED.load(Ordering::Relaxed),
+            "connections_shed": CONNECTIONS_SHED.load(Ordering::Relaxed),
+        },
+    })
+}
+
 // ── The fleet proof ─────────────────────────────────────────────────────────
 
 const PROOF_DOMAIN: &str = "celld-peer-cert-v1";
@@ -120,7 +203,12 @@ const DIAL_SUFFIX: &str = ".dial.celld.invalid";
 
 static FLEET_KEY: OnceLock<[u8; 32]> = OnceLock::new();
 static DIAL_TLS: AtomicBool = AtomicBool::new(false);
-static STALE_PINS: AtomicU64 = AtomicU64::new(0);
+static STALE_ACCEPTS: AtomicU64 = AtomicU64::new(0);
+static PIN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+/// Listener counters, kept here so `/state` reads one place.
+pub static UNAUTHENTICATED: AtomicU64 = AtomicU64::new(0);
+pub static HANDSHAKES_FAILED: AtomicU64 = AtomicU64::new(0);
+pub static CONNECTIONS_SHED: AtomicU64 = AtomicU64::new(0);
 
 /// Give the dialer the fleet secret it verifies certificates with.
 pub fn install_fleet_key(key: &[u8; 32]) {
@@ -129,18 +217,13 @@ pub fn install_fleet_key(key: &[u8; 32]) {
 
 /// Dial peers that publish a peer listener over TLS. A node enables this
 /// when it has a peer listener itself; an operator command always does.
+/// Call it before the first peer client is built.
 pub fn enable_tls_dialing() {
     DIAL_TLS.store(true, Ordering::SeqCst);
 }
 
 pub fn tls_dialing() -> bool {
     DIAL_TLS.load(Ordering::SeqCst)
-}
-
-/// Connections accepted on a fleet proof while the lease pin named another
-/// key. Reported in `/state`.
-pub fn stale_pins() -> u64 {
-    STALE_PINS.load(Ordering::Relaxed)
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -177,7 +260,7 @@ pub struct PeerIdentity {
     /// `HOST:PORT` other nodes dial.
     pub advertise: String,
     /// Lowercase hex SHA-256 of the certificate's SubjectPublicKeyInfo.
-    pub cert_sha256: String,
+    pub spki_sha256: String,
     server: Arc<rustls::ServerConfig>,
 }
 
@@ -198,8 +281,8 @@ fn generate_certificate(
 )> {
     use rcgen::PublicKeyData as _;
     let key_pair = rcgen::KeyPair::generate().context("generate the peer listener key")?;
-    let cert_sha256 = hex(&Sha256::digest(key_pair.subject_public_key_info()));
-    let mut params = rcgen::CertificateParams::new(vec![proof_name(key, node, &cert_sha256)])
+    let spki_sha256 = hex(&Sha256::digest(key_pair.subject_public_key_info()));
+    let mut params = rcgen::CertificateParams::new(vec![proof_name(key, node, &spki_sha256)])
         .context("build the peer listener certificate")?;
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -214,14 +297,14 @@ fn generate_certificate(
     // certificate. Prove here that both sides hash the same bytes.
     let (read_back, _) = read_certificate(&der)?;
     anyhow::ensure!(
-        read_back == cert_sha256,
+        read_back == spki_sha256,
         "the peer listener certificate does not carry the generated key"
     );
-    Ok((key_pair, der, cert_sha256))
+    Ok((key_pair, der, spki_sha256))
 }
 
 fn generate_identity(key: &[u8; 32], node: &str, advertise: &str) -> anyhow::Result<PeerIdentity> {
-    let (key_pair, der, cert_sha256) = generate_certificate(key, node)?;
+    let (key_pair, der, spki_sha256) = generate_certificate(key, node)?;
     let private = rustls::pki_types::PrivateKeyDer::Pkcs8(
         rustls::pki_types::PrivatePkcs8KeyDer::from(key_pair.serialize_der()),
     );
@@ -232,9 +315,15 @@ fn generate_identity(key: &[u8; 32], node: &str, advertise: &str) -> anyhow::Res
         .with_single_cert(vec![der], private)
         .context("install the peer listener certificate")?;
     server.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // No resumption and no early data: every connection proves the key
+    // again, and nothing a stranger sends is acted on before the handshake
+    // completes.
+    server.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    server.send_tls13_tickets = 0;
+    server.max_early_data_size = 0;
     Ok(PeerIdentity {
         advertise: advertise.to_string(),
-        cert_sha256,
+        spki_sha256,
         server: Arc::new(server),
     })
 }
@@ -254,11 +343,12 @@ pub fn install_identity(
     Ok(IDENTITY.get().expect("installed above"))
 }
 
-/// The peer transport this node publishes in its lease.
+/// The peer transport this node publishes in its lease: the address and
+/// the key fingerprint.
 pub fn published() -> Option<(&'static str, &'static str)> {
     IDENTITY
         .get()
-        .map(|identity| (identity.advertise.as_str(), identity.cert_sha256.as_str()))
+        .map(|identity| (identity.advertise.as_str(), identity.spki_sha256.as_str()))
 }
 
 pub fn acceptor() -> Option<tokio_rustls::TlsAcceptor> {
@@ -278,6 +368,19 @@ fn read_certificate(
     Ok((hex(&Sha256::digest(spki.as_ref())), names))
 }
 
+/// Parse `--peer-advertise`: `IP:PORT` or `HOST:PORT`. A public address is
+/// the point of the peer listener, so none of the private-network rules of
+/// `--advertise` apply.
+pub fn parse_peer_advertise(value: &str) -> anyhow::Result<String> {
+    let advertise = crate::startup::parse_advertise(value).map_err(|error| {
+        anyhow!(
+            "{}",
+            error.to_string().replace("--advertise", "--peer-advertise")
+        )
+    })?;
+    Ok(advertise.to_string())
+}
+
 // ── The dial registry ───────────────────────────────────────────────────────
 
 /// One peer's TLS route, as its lease published it.
@@ -287,16 +390,20 @@ pub struct PeerRoute {
     pub port: u16,
     /// The published `peer_addr`, for messages.
     pub peer_addr: String,
-    /// The published pin.
-    pub cert_sha256: String,
+    /// The published key fingerprint.
+    pub spki_sha256: String,
     dial_host: String,
+    /// The expiry of the newest lease that published this route.
+    expires_ms: AtomicU64,
     /// The key the peer presented on the last handshake.
     seen: Mutex<Option<String>>,
+    /// Monotonic ms of the last lease re-read this route asked for.
+    refresh_asked_ms: AtomicU64,
 }
 
 impl PeerRoute {
-    /// The key hash of the last certificate this process accepted from the
-    /// peer, if it has connected.
+    /// The key hash of the last certificate the peer presented to this
+    /// process, accepted or not.
     pub fn presented(&self) -> Option<String> {
         self.seen.lock().unwrap().clone()
     }
@@ -306,6 +413,10 @@ impl PeerRoute {
 struct Registry {
     by_node: HashMap<String, Arc<PeerRoute>>,
     by_dial_host: HashMap<String, Arc<PeerRoute>>,
+    /// The newest lease expiry seen per node, so an older copy of a lease
+    /// (the shared fleet sample lags the lease itself) never replaces a
+    /// newer route.
+    newest_ms: HashMap<String, u64>,
 }
 
 static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
@@ -328,26 +439,42 @@ fn split_host_port(address: &str) -> Option<(String, u16)> {
 }
 
 /// Record what a lease says about a peer's TLS route. Every lease read
-/// passes through here, so the registry is as fresh as the leases the
+/// passes through here, so the registry is as fresh as the newest lease the
 /// process has seen. A lease without a peer listener clears the route.
-pub fn observe_lease(node: &str, peer_addr: Option<&str>, cert_sha256: Option<&str>) {
-    let route = match (peer_addr, cert_sha256) {
+pub fn observe_lease(
+    node: &str,
+    expires_ms: u64,
+    peer_addr: Option<&str>,
+    spki_sha256: Option<&str>,
+) {
+    let route = match (peer_addr, spki_sha256) {
         (Some(peer_addr), Some(pin)) if is_sha256_hex(pin) => {
             split_host_port(peer_addr).map(|(host, port)| (peer_addr, pin, host, port))
         }
         _ => None,
     };
     let mut registry = registry().lock().unwrap();
+    if registry
+        .newest_ms
+        .get(node)
+        .is_some_and(|newest| expires_ms < *newest)
+    {
+        return;
+    }
+    if registry.newest_ms.len() >= REGISTRY_CAP && !registry.newest_ms.contains_key(node) {
+        let known: Vec<String> = registry.by_node.keys().cloned().collect();
+        registry.newest_ms.retain(|node, _| known.contains(node));
+    }
+    registry.newest_ms.insert(node.to_string(), expires_ms);
     let Some((peer_addr, pin, host, port)) = route else {
         registry.by_node.remove(node);
         return;
     };
-    if registry
-        .by_node
-        .get(node)
-        .is_some_and(|known| known.peer_addr == peer_addr && known.cert_sha256 == pin)
-    {
-        return;
+    if let Some(known) = registry.by_node.get(node) {
+        if known.peer_addr == peer_addr && known.spki_sha256 == pin {
+            known.expires_ms.store(expires_ms, Ordering::Relaxed);
+            return;
+        }
     }
     // The name changes with the pin, so a connection pool keyed by host
     // never reuses a connection across a certificate change.
@@ -358,9 +485,11 @@ pub fn observe_lease(node: &str, peer_addr: Option<&str>, cert_sha256: Option<&s
         host,
         port,
         peer_addr: peer_addr.to_string(),
-        cert_sha256: pin.to_string(),
+        spki_sha256: pin.to_string(),
         dial_host: dial_host.clone(),
+        expires_ms: AtomicU64::new(expires_ms),
         seen: Mutex::new(None),
+        refresh_asked_ms: AtomicU64::new(0),
     });
     if registry.by_dial_host.len() >= REGISTRY_CAP {
         let current: Vec<Arc<PeerRoute>> = registry.by_node.values().cloned().collect();
@@ -380,6 +509,48 @@ pub fn route(node: &str) -> Option<Arc<PeerRoute>> {
         return None;
     }
     registry().lock().unwrap().by_node.get(node).cloned()
+}
+
+/// Whether the newest lease of `node` this process has read publishes a
+/// peer listener, whatever this process dials.
+pub fn publishes_listener(node: &str) -> bool {
+    registry().lock().unwrap().by_node.contains_key(node)
+}
+
+/// What a node says once at startup about each live peer it will reach
+/// without TLS although one of the two has a peer listener. `None` when
+/// both or neither have one.
+pub fn mixed_transport_note(
+    own_region: Option<&str>,
+    peer: &str,
+    peer_addr: &str,
+    peer_region: Option<&str>,
+) -> Option<String> {
+    let own = published().is_some();
+    let theirs = publishes_listener(peer);
+    if own == theirs {
+        return None;
+    }
+    let place = if celld_logic::region::outside(own_region, peer_region) {
+        format!(
+            ", and it is in another region ({}). A plain address rarely routes between \
+             datacenters: give every node a peer listener before the fleet spans two",
+            peer_region.unwrap_or("none")
+        )
+    } else {
+        String::new()
+    };
+    Some(if own {
+        format!(
+            "node {peer} has no peer listener, so this node reaches it without TLS at its \
+             internal address {peer_addr}{place}"
+        )
+    } else {
+        format!(
+            "node {peer} has a peer listener and this node has none, so this node reaches it \
+             without TLS at its internal address {peer_addr}{place}"
+        )
+    })
 }
 
 /// `scheme://authority` for a request to `node`, whose lease names the plain
@@ -405,6 +576,37 @@ pub fn transport_name(node: &str) -> &'static str {
     }
 }
 
+// ── Reading a lease again ───────────────────────────────────────────────────
+
+type Refresher = Box<dyn Fn(String) + Send + Sync>;
+static REFRESHER: OnceLock<Refresher> = OnceLock::new();
+const REFRESH_INTERVAL_MS: u64 = 500;
+
+/// Install the function that reads one node's lease again. It runs on the
+/// handshake path, so it must only start the read, not wait for it. The
+/// read ends in [`observe_lease`].
+pub fn install_lease_refresher(refresher: impl Fn(String) + Send + Sync + 'static) {
+    let _ = REFRESHER.set(Box::new(refresher));
+}
+
+fn ask_refresh(route: &PeerRoute) {
+    let Some(refresher) = REFRESHER.get() else {
+        return;
+    };
+    let now = crate::asyncrt::mono_ms().max(1);
+    let last = route.refresh_asked_ms.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < REFRESH_INTERVAL_MS {
+        return;
+    }
+    if route
+        .refresh_asked_ms
+        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        refresher(route.node.clone());
+    }
+}
+
 // ── The dialer ──────────────────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -412,7 +614,7 @@ struct FleetVerifier {
     algorithms: rustls::crypto::WebPkiSupportedAlgorithms,
 }
 
-fn refuse(reason: &str) -> rustls::Error {
+fn refuse(reason: impl std::fmt::Display) -> rustls::Error {
     rustls::Error::General(format!("celld peer certificate refused: {reason}"))
 }
 
@@ -423,7 +625,7 @@ impl rustls::client::danger::ServerCertVerifier for FleetVerifier {
         _intermediates: &[rustls::pki_types::CertificateDer<'_>],
         server_name: &rustls::pki_types::ServerName<'_>,
         _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
+        now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
         // No certificate authority, no system roots and no host name trust:
         // the name only selects the route this process built from a lease.
@@ -442,31 +644,58 @@ impl rustls::client::danger::ServerCertVerifier for FleetVerifier {
             .ok_or_else(|| refuse("this process has not read the fleet secret"))?;
         let (presented, names) =
             read_certificate(end_entity).map_err(|_| refuse("the certificate does not parse"))?;
+        *route.seen.lock().unwrap() = Some(presented.clone());
         let expected = proof_name(key, &route.node, &presented);
         let proven = names.iter().fold(false, |proven, name| {
             use subtle::ConstantTimeEq as _;
             proven | bool::from(name.as_bytes().ct_eq(expected.as_bytes()))
         });
         if !proven {
-            return Err(refuse(
-                "it carries no fleet proof for the node this route names",
-            ));
+            return Err(refuse(format_args!(
+                "it carries no fleet proof for node {}: the listener at {} belongs to another \
+                 fleet or another node",
+                route.node, route.peer_addr
+            )));
         }
-        if presented != route.cert_sha256 {
-            // The process restarted and its lease is not republished, or
-            // this process holds an older lease. The fleet proof and the
-            // handshake signature still bind the key to the node id.
-            STALE_PINS.fetch_add(1, Ordering::Relaxed);
-            tracing::info!(
-                event = "peer_tls_pin_stale",
+        if presented == route.spki_sha256 {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        let lease_expires_ms = route.expires_ms.load(Ordering::Relaxed);
+        if now.as_secs().saturating_mul(1_000) < lease_expires_ms {
+            // A live lease names the one process that may answer as this
+            // node. Another key under the same node id is a process that
+            // exited and still listens, or a restart this process has not
+            // read yet. Read the lease again; the caller's retry decides.
+            PIN_REFUSALS.fetch_add(1, Ordering::Relaxed);
+            ask_refresh(&route);
+            tracing::warn!(
+                event = "peer_tls_fingerprint_mismatch",
                 node = %route.node,
                 peer_addr = %route.peer_addr,
-                lease_cert_sha256 = %route.cert_sha256,
-                presented_cert_sha256 = %presented,
-                "peer presented a newer certificate than its lease pins; accepted on its fleet proof"
+                lease_spki_sha256 = %route.spki_sha256,
+                presented_spki_sha256 = %presented,
+                "peer presented a key its live lease does not publish; refused, reading the lease again"
             );
+            return Err(refuse(format_args!(
+                "the key {presented} does not match the fingerprint {} in the live lease of \
+                 node {}",
+                route.spki_sha256, route.node
+            )));
         }
-        *route.seen.lock().unwrap() = Some(presented);
+        // The lease expired, so it describes no running process: this is a
+        // node that restarted and serves its follower fragments before it
+        // installs its next lease. The fleet proof and the handshake
+        // signature still bind the key to the node id.
+        STALE_ACCEPTS.fetch_add(1, Ordering::Relaxed);
+        ask_refresh(&route);
+        tracing::info!(
+            event = "peer_tls_accepted_on_fleet_proof",
+            node = %route.node,
+            peer_addr = %route.peer_addr,
+            lease_spki_sha256 = %route.spki_sha256,
+            presented_spki_sha256 = %presented,
+            "peer presented a new key after its lease expired; accepted on its fleet proof"
+        );
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -496,12 +725,16 @@ impl rustls::client::danger::ServerCertVerifier for FleetVerifier {
 fn client_config() -> rustls::ClientConfig {
     let provider = provider();
     let algorithms = provider.signature_verification_algorithms;
-    rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("the ring provider supports TLS 1.3")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(FleetVerifier { algorithms }))
-        .with_no_client_auth()
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    // A resumed session skips the certificate. Every connection verifies.
+    config.resumption = rustls::client::Resumption::disabled();
+    config
 }
 
 struct MeshResolver;
@@ -545,59 +778,16 @@ pub fn peer_client_builder() -> reqwest::ClientBuilder {
         .dns_resolver(Arc::new(MeshResolver))
 }
 
-// ── Mixed fleets ────────────────────────────────────────────────────────────
-
-/// A lease, reduced to what the transport check reads.
-pub struct LeaseTransport<'a> {
-    pub node: &'a str,
-    pub addr: &'a str,
-    pub peer_addr: Option<&'a str>,
-}
-
-impl LeaseTransport<'_> {
-    /// Reachable only through its peer listener: it publishes that address
-    /// as its internal one, because it has no other address a peer can use.
-    fn mesh_only(&self) -> bool {
-        self.peer_addr.is_some_and(|peer_addr| peer_addr == self.addr)
-    }
-}
-
-/// Why this node cannot join the live fleet with its transport settings.
-///
-/// Two combinations cannot route and are refused before the node takes a
-/// lease: a node without a peer listener beside a peer that is reachable
-/// only through one, and a node reachable only through its peer listener
-/// beside a peer that cannot dial TLS. Every other mix routes: TLS between
-/// nodes that both have a peer listener, plain HTTP on the internal
-/// addresses otherwise.
-pub fn transport_conflict(
-    own: &LeaseTransport<'_>,
-    live: &[LeaseTransport<'_>],
-) -> Option<String> {
-    for peer in live.iter().filter(|peer| peer.node != own.node) {
-        if own.peer_addr.is_none() && peer.mesh_only() {
-            return Some(format!(
-                "node {} is reachable only through its peer listener ({}), and this node has \
-                 none. Start this node with --peer-listen and --peer-advertise",
-                peer.node, peer.addr
-            ));
-        }
-        if own.mesh_only() && peer.peer_addr.is_none() {
-            return Some(format!(
-                "node {} has no peer listener, and this node is reachable only through its \
-                 own. Give this node an internal --advertise address that node {} can reach, \
-                 or start node {} with --peer-listen first",
-                peer.node, peer.node, peer.node
-            ));
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustls::client::danger::ServerCertVerifier as _;
+
+    const HOUR_MS: u64 = 3_600_000;
+
+    fn now_ms() -> u64 {
+        rustls::pki_types::UnixTime::now().as_secs() * 1_000
+    }
 
     fn verify(
         dial_host: &str,
@@ -625,78 +815,137 @@ mod tests {
     }
 
     #[test]
-    fn a_certificate_needs_the_fleet_proof_for_the_dialed_node() {
+    fn a_certificate_needs_the_fleet_proof_and_the_live_lease_fingerprint() {
         let key = [7_u8; 32];
         install_fleet_key(&key);
         let (_, der, presented) = generate_certificate(&key, "node-a").unwrap();
         assert!(is_sha256_hex(&presented));
         assert!(generate_identity(&key, "node-a", "127.0.0.1:1").is_ok());
+        let live = now_ms() + HOUR_MS;
 
-        // The pinned key and the proof: accepted, and nothing is stale.
-        observe_lease("node-a", Some("127.0.0.1:9443"), Some(&presented));
-        let before = stale_pins();
+        // The published key and the proof: accepted.
+        observe_lease("node-a", live, Some("127.0.0.1:9443"), Some(&presented));
         verify(&dial_host("node-a"), &der).unwrap();
-        assert_eq!(stale_pins(), before);
 
-        // A stale pin with a valid proof: accepted and counted.
-        observe_lease("node-a", Some("127.0.0.1:9443"), Some(&"0".repeat(64)));
-        verify(&dial_host("node-a"), &der).unwrap();
-        assert_eq!(stale_pins(), before + 1);
+        // A live lease that publishes another key: refused, although the
+        // certificate carries a valid fleet proof for this node.
+        let refused = PIN_REFUSALS.load(Ordering::Relaxed);
+        observe_lease(
+            "node-a",
+            live + 1,
+            Some("127.0.0.1:9443"),
+            Some(&"0".repeat(64)),
+        );
+        let error = verify(&dial_host("node-a"), &der).unwrap_err();
+        assert!(
+            error.to_string().contains("does not match the fingerprint"),
+            "{error}"
+        );
+        assert_eq!(PIN_REFUSALS.load(Ordering::Relaxed), refused + 1);
+        assert_eq!(
+            route_for_test("node-a").presented().as_deref(),
+            Some(presented.as_str())
+        );
 
         // The same certificate does not prove another node id, even when
-        // that node's lease pins exactly this key.
-        observe_lease("node-b", Some("127.0.0.1:9444"), Some(&presented));
+        // that node's lease publishes exactly this key.
+        observe_lease("node-b", live, Some("127.0.0.1:9444"), Some(&presented));
         assert!(verify(&dial_host("node-b"), &der).is_err());
 
         // A certificate made without the fleet secret is refused even
-        // though the lease pins its key.
+        // though the lease publishes its key.
         let (_, foreign, foreign_key) = generate_certificate(&[9_u8; 32], "node-c").unwrap();
-        observe_lease("node-c", Some("127.0.0.1:9445"), Some(&foreign_key));
-        assert!(verify(&dial_host("node-c"), &foreign).is_err());
+        observe_lease("node-c", live, Some("127.0.0.1:9445"), Some(&foreign_key));
+        let error = verify(&dial_host("node-c"), &foreign).unwrap_err();
+        assert!(error.to_string().contains("no fleet proof"), "{error}");
 
         // A name that is no registered route is refused.
         assert!(verify("example.com", &der).is_err());
     }
 
+    fn route_for_test(node: &str) -> Arc<PeerRoute> {
+        registry()
+            .lock()
+            .unwrap()
+            .by_node
+            .get(node)
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn an_expired_lease_is_no_fingerprint() {
+        let key = [7_u8; 32];
+        install_fleet_key(&key);
+        let (_, der, _) = generate_certificate(&key, "node-r").unwrap();
+        // The lease of the process that exited: expired, another key.
+        let expired = now_ms().saturating_sub(5_000);
+        observe_lease(
+            "node-r",
+            expired,
+            Some("127.0.0.1:9450"),
+            Some(&"1".repeat(64)),
+        );
+        let accepted = STALE_ACCEPTS.load(Ordering::Relaxed);
+        verify(&dial_host("node-r"), &der).unwrap();
+        assert!(STALE_ACCEPTS.load(Ordering::Relaxed) > accepted);
+        // Still only with the fleet proof.
+        let (_, foreign, _) = generate_certificate(&[9_u8; 32], "node-r").unwrap();
+        assert!(verify(&dial_host("node-r"), &foreign).is_err());
+    }
+
+    #[test]
+    fn an_older_copy_of_a_lease_never_replaces_a_newer_route() {
+        let new_pin = "a".repeat(64);
+        let old_pin = "b".repeat(64);
+        observe_lease("node-o", 2_000, Some("peer.example:8443"), Some(&new_pin));
+        // The fleet sample still carries the lease of the previous process.
+        observe_lease("node-o", 1_000, Some("peer.example:8443"), Some(&old_pin));
+        assert_eq!(route_for_test("node-o").spki_sha256, new_pin);
+        observe_lease("node-o", 1_500, None, None);
+        assert_eq!(route_for_test("node-o").spki_sha256, new_pin);
+        // A renewal keeps the route and moves its expiry.
+        let before = dial_host("node-o");
+        observe_lease("node-o", 3_000, Some("peer.example:8443"), Some(&new_pin));
+        assert_eq!(dial_host("node-o"), before);
+        assert_eq!(
+            route_for_test("node-o").expires_ms.load(Ordering::Relaxed),
+            3_000
+        );
+    }
+
     #[test]
     fn a_lease_without_a_peer_listener_clears_the_route() {
         enable_tls_dialing();
-        observe_lease("node-x", Some("peer.example:8443"), Some(&"a".repeat(64)));
+        observe_lease(
+            "node-x",
+            1,
+            Some("peer.example:8443"),
+            Some(&"a".repeat(64)),
+        );
         assert!(url("node-x", "10.0.0.1:8081", "/peer/probe").starts_with("https://n"));
         assert!(url("node-x", "10.0.0.1:8081", "/peer/probe").ends_with(":8443/peer/probe"));
-        observe_lease("node-x", None, None);
+        observe_lease("node-x", 2, None, None);
         assert_eq!(
             url("node-x", "10.0.0.1:8081", "/peer/probe"),
             "http://10.0.0.1:8081/peer/probe"
         );
-        // A malformed pin is no route.
-        observe_lease("node-x", Some("peer.example:8443"), Some("ABC"));
+        // A malformed fingerprint is no route.
+        observe_lease("node-x", 3, Some("peer.example:8443"), Some("ABC"));
         assert_eq!(transport_name("node-x"), "plain");
     }
 
     #[test]
-    fn mixed_fleets_that_cannot_route_are_named() {
-        let plain = LeaseTransport { node: "p", addr: "10.0.0.1:8081", peer_addr: None };
-        let dual = LeaseTransport {
-            node: "d",
-            addr: "10.0.0.2:8081",
-            peer_addr: Some("203.0.113.2:8443"),
-        };
-        let mesh = LeaseTransport {
-            node: "m",
-            addr: "203.0.113.3:8443",
-            peer_addr: Some("203.0.113.3:8443"),
-        };
-        assert!(transport_conflict(&plain, &[dual.clone_ref()]).is_none());
-        assert!(transport_conflict(&dual, &[plain.clone_ref(), mesh.clone_ref()]).is_none());
-        assert!(transport_conflict(&plain, &[mesh.clone_ref()]).is_some());
-        assert!(transport_conflict(&mesh, &[plain.clone_ref()]).is_some());
-        assert!(transport_conflict(&mesh, &[dual.clone_ref(), mesh.clone_ref()]).is_none());
-    }
-
-    impl<'a> LeaseTransport<'a> {
-        fn clone_ref(&self) -> LeaseTransport<'a> {
-            LeaseTransport { node: self.node, addr: self.addr, peer_addr: self.peer_addr }
-        }
+    fn peer_advertise_accepts_public_addresses() {
+        assert_eq!(
+            parse_peer_advertise("203.0.113.7:8443").unwrap(),
+            "203.0.113.7:8443"
+        );
+        assert_eq!(
+            parse_peer_advertise("node-a.example.com:8443").unwrap(),
+            "node-a.example.com:8443"
+        );
+        assert!(parse_peer_advertise("0.0.0.0:8443").is_err());
+        assert!(parse_peer_advertise("203.0.113.7").is_err());
     }
 }

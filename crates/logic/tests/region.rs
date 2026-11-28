@@ -21,7 +21,16 @@ fn labels() {
     for good in ["fra", "eu-central-1", "a", "dc2"] {
         assert!(valid_label(good), "{good}");
     }
-    for bad in ["", "FRA", "eu_central", "-fra", "fra-", "a b", "é", &"x".repeat(33)] {
+    for bad in [
+        "",
+        "FRA",
+        "eu_central",
+        "-fra",
+        "fra-",
+        "a b",
+        "é",
+        &"x".repeat(33),
+    ] {
         assert!(!valid_label(bad), "{bad}");
     }
 }
@@ -40,10 +49,22 @@ fn unlabeled_nodes_are_one_region_but_never_an_outside_copy() {
 fn auto_spread_needs_a_label_and_a_second_live_region() {
     let auto = SpreadSetting::Auto;
     assert_eq!(effective_spread(auto, None, [Some("hel")]), Spread::Any);
-    assert_eq!(effective_spread(auto, Some("fra"), [Some("fra"), None]), Spread::Any);
-    assert_eq!(effective_spread(auto, Some("fra"), [Some("fra"), Some("hel")]), Spread::Region);
-    assert_eq!(effective_spread(SpreadSetting::Any, Some("fra"), [Some("hel")]), Spread::Any);
-    assert_eq!(effective_spread(SpreadSetting::Region, Some("fra"), [Some("fra")]), Spread::Region);
+    assert_eq!(
+        effective_spread(auto, Some("fra"), [Some("fra"), None]),
+        Spread::Any
+    );
+    assert_eq!(
+        effective_spread(auto, Some("fra"), [Some("fra"), Some("hel")]),
+        Spread::Region
+    );
+    assert_eq!(
+        effective_spread(SpreadSetting::Any, Some("fra"), [Some("hel")]),
+        Spread::Any
+    );
+    assert_eq!(
+        effective_spread(SpreadSetting::Region, Some("fra"), [Some("fra")]),
+        Spread::Region
+    );
     assert_eq!(SpreadSetting::parse("region"), Some(SpreadSetting::Region));
     assert_eq!(SpreadSetting::parse("Region"), None);
 }
@@ -76,7 +97,10 @@ fn region_spread_takes_one_outside_and_one_inside_follower() {
 fn region_spread_without_an_outside_follower_recruits_nobody() {
     let local = candidates(&[("a2", Some("fra")), ("u1", None)]);
     assert!(select_followers(Spread::Region, Some("fra"), &local, 2).is_empty());
-    assert_eq!(select_followers(Spread::Any, Some("fra"), &local, 2).len(), 2);
+    assert_eq!(
+        select_followers(Spread::Any, Some("fra"), &local, 2).len(),
+        2
+    );
     // Only outside followers: both seats go outside.
     let remote = candidates(&[("b1", Some("hel")), ("c1", Some("ams"))]);
     assert_eq!(
@@ -88,8 +112,16 @@ fn region_spread_without_an_outside_follower_recruits_nobody() {
 #[test]
 fn ensemble_check_matches_selection() {
     assert!(ensemble_satisfies(Spread::Any, Some("fra"), [Some("fra")]));
-    assert!(!ensemble_satisfies(Spread::Region, Some("fra"), [Some("fra"), None]));
-    assert!(ensemble_satisfies(Spread::Region, Some("fra"), [Some("fra"), Some("hel")]));
+    assert!(!ensemble_satisfies(
+        Spread::Region,
+        Some("fra"),
+        [Some("fra"), None]
+    ));
+    assert!(ensemble_satisfies(
+        Spread::Region,
+        Some("fra"),
+        [Some("fra"), Some("hel")]
+    ));
     assert!(!ensemble_satisfies(Spread::Region, Some("fra"), []));
 }
 
@@ -127,8 +159,14 @@ fn balancing_never_crosses_a_region() {
         peer("b1", Some("hel"), 0),
         peer("b2", Some("hel"), 0),
     ];
-    assert_eq!(rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 32), Some(32));
-    assert_eq!(rebalance::receivers(&peers, "a1", 10_500, 5_000), vec!["a2".to_string()]);
+    assert_eq!(
+        rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 32),
+        Some(32)
+    );
+    assert_eq!(
+        rebalance::receivers(&peers, "a1", 10_500, 5_000),
+        vec!["a2".to_string()]
+    );
     assert_eq!(rebalance::surplus(&peers, "b1", 10_500, 5_000, 0, 32), None);
     assert!(rebalance::receivers(&peers, "b1", 10_500, 5_000).is_empty());
 
@@ -139,14 +177,24 @@ fn balancing_never_crosses_a_region() {
         peer("a2", Some("fra"), 40),
         peer("b1", Some("hel"), 0),
     ];
-    assert_eq!(rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 32), Some(9));
+    assert_eq!(
+        rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 32),
+        Some(9)
+    );
 }
 
 #[test]
 fn a_fleet_without_labels_balances_as_before() {
-    let peers = vec![peer("a1", None, 90), peer("a2", None, 0), peer("a3", None, 0)];
+    let peers = vec![
+        peer("a1", None, 90),
+        peer("a2", None, 0),
+        peer("a3", None, 0),
+    ];
     // Target 30 each, receivers fill to the 2% deadband: 29 + 29.
-    assert_eq!(rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 100), Some(58));
+    assert_eq!(
+        rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 100),
+        Some(58)
+    );
     assert_eq!(rebalance::receivers(&peers, "a1", 10_500, 5_000).len(), 2);
 }
 
@@ -154,6 +202,10 @@ fn a_fleet_without_labels_balances_as_before() {
 fn a_pause_in_another_region_still_stops_every_move() {
     let mut paused = peer("b1", Some("hel"), 0);
     paused.rebalance_paused = true;
-    let peers = vec![peer("a1", Some("fra"), 100), peer("a2", Some("fra"), 0), paused];
+    let peers = vec![
+        peer("a1", Some("fra"), 100),
+        peer("a2", Some("fra"), 0),
+        paused,
+    ];
     assert_eq!(rebalance::surplus(&peers, "a1", 10_500, 5_000, 0, 32), None);
 }

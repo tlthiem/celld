@@ -30,6 +30,7 @@ fn config() -> Config {
         alarm_resident_ms: 0,
         idle_evict_ms: None,
         pressure: Default::default(),
+        region: None,
     }
 }
 

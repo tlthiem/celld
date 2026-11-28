@@ -403,7 +403,6 @@ async fn diagnose_checks(
                 continue;
             }
         };
-        node.observe_transport();
         let region = node.region.as_deref().unwrap_or("none");
         let tls = crate::mesh::route(&node.node);
         if node.peer_addr.is_some() && tls.is_none() {
@@ -411,8 +410,8 @@ async fn diagnose_checks(
             out.row(&Check::fail(
                 format!("peer {peer}"),
                 format!(
-                    "malformed peer listener in the lease: peer_addr={:?} peer_cert_sha256={:?}",
-                    node.peer_addr, node.peer_cert_sha256
+                    "malformed peer listener in the lease: peer_addr={:?} peer_spki_sha256={:?}",
+                    node.peer_addr, node.peer_spki_sha256
                 ),
             ))?;
             continue;
@@ -446,35 +445,39 @@ async fn diagnose_checks(
                 failures += 1;
                 out.row(&Check::fail(
                     format!("peer {peer} at {}", node.addr),
-                    format!("transport=plain region={region} unreachable: {error}"),
+                    format!("transport=plain reachable=no region={region}: {error:#}"),
                 ))?;
                 continue;
             }
-            out.row(&peer_ok(&node, &node.addr, format!("transport=plain region={region}")))?;
+            out.row(&peer_ok(
+                &node,
+                &node.addr,
+                format!("transport=plain reachable=yes region={region}"),
+            ))?;
             continue;
         };
-        if let Err(error) = crate::peer_probe::probe(&http, &node, &auth).await {
+        let probed = crate::peer_probe::probe(&http, &node, &auth).await;
+        // What the listener presented, whether or not it was accepted. A
+        // node writes its own lease, so a live lease that publishes another
+        // key was changed by someone else, or the address leads to another
+        // process of this node id.
+        let fingerprint = match tls.presented() {
+            Some(presented) if presented == tls.spki_sha256 => "match".to_string(),
+            Some(presented) => format!(
+                "mismatch (lease {}, presented {presented})",
+                tls.spki_sha256
+            ),
+            None => "unverified".to_string(),
+        };
+        if let Err(error) = probed {
             failures += 1;
             out.row(&Check::fail(
                 format!("peer {peer} at {}", tls.peer_addr),
                 // The whole chain: a refused certificate is a source of the
                 // connect error, and it is the line the operator needs.
-                format!("transport=tls region={region} unreachable: {error:#}"),
-            ))?;
-            continue;
-        }
-        let presented = tls.presented().unwrap_or_default();
-        if presented != tls.cert_sha256 {
-            // The node writes its own lease, so a live lease that pins
-            // another key was changed by someone else, or the address
-            // leads to another process of this node id.
-            failures += 1;
-            out.row(&Check::fail(
-                format!("peer {peer} at {}", tls.peer_addr),
                 format!(
-                    "transport=tls region={region} fingerprint=mismatch: the lease pins {} \
-                     and the node presented {presented}",
-                    tls.cert_sha256
+                    "transport=tls fingerprint={fingerprint} reachable=no region={region}: \
+                     {error:#}"
                 ),
             ))?;
             continue;
@@ -482,7 +485,7 @@ async fn diagnose_checks(
         out.row(&peer_ok(
             &node,
             &tls.peer_addr,
-            format!("transport=tls fingerprint=match region={region}"),
+            format!("transport=tls fingerprint={fingerprint} reachable=yes region={region}"),
         ))?;
     }
     if expired > 0 {

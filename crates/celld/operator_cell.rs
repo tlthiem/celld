@@ -214,7 +214,6 @@ async fn live_nodes(
                 continue;
             }
         };
-        lease.observe_transport();
         // A TLS route is safe on a public address; only the plain internal
         // address needs the private-network rule below.
         if crate::mesh::route(node).is_some() {
