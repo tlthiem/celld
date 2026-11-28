@@ -48,6 +48,9 @@ pub struct ActivitySnapshot {
     /// Balancing moves no peer acquired. A subset of `handoff_failed`; the
     /// cell stayed unowned and its next request re-reads ownership.
     pub rebalance_failed: u64,
+    /// Fork: balancing moves that ended because a request arrived for the
+    /// cell before a peer had acquired it.
+    pub rebalance_stood_down: u64,
     /// Cached owner or capacity routes retired after an observed lease
     /// deadline. Counts one per retirement, including healthy renewals;
     /// lease-less adoption replies and explicit invalidations do not count.

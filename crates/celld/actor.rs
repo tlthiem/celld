@@ -610,6 +610,11 @@ pub enum Message {
         cell: String,
         reply: oneshot::Sender<Option<u64>>,
     },
+    /// Fork: what a request for this cell waits for, for a log line.
+    WaitReason {
+        cell: String,
+        reply: oneshot::Sender<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1434,7 +1439,8 @@ impl AppHandle {
         resident_work: Option<ResidentWork>,
     ) -> (u64, RequestPathOutcome) {
         let request = crate::asyncrt::next_core_request();
-        let (reply, receive) = oneshot::channel();
+        let (reply, mut receive) = oneshot::channel();
+        let scope = cell.clone();
         if self
             .tx
             .send(Message::Request {
@@ -1450,7 +1456,48 @@ impl AppHandle {
             return (request, RequestPathOutcome::SubmissionFailure);
         }
         let mut cancel = RouteCancelGuard::new(self.tx.clone(), request);
-        let outcome = match receive.await {
+        // Fork: a route that takes more than a second is a request parked
+        // behind a transition of its cell. Say which one, once, while it
+        // still waits: afterwards the cell has moved on.
+        let started = crate::asyncrt::mono_ms();
+        let routed = match crate::asyncrt::timeout(crate::waits::SLOW, &mut receive).await {
+            Ok(routed) => routed,
+            Err(_) => {
+                crate::waits::count(&crate::waits::ROUTE_SLOW);
+                let (ask, answer) = oneshot::channel();
+                let reason = match self.tx.send(Message::WaitReason {
+                    cell: scope.clone(),
+                    reply: ask,
+                }) {
+                    Ok(()) => answer.await.unwrap_or_else(|_| "core stopped".into()),
+                    Err(_) => "core stopped".into(),
+                };
+                tracing::warn!(
+                    event = "route_wait_slow",
+                    %scope,
+                    request,
+                    %reason,
+                    waited_ms = crate::asyncrt::mono_ms().saturating_sub(started),
+                    "a request has waited more than a second for its route"
+                );
+                let routed = receive.await;
+                tracing::warn!(
+                    event = "route_wait_ended",
+                    %scope,
+                    request,
+                    waited_ms = crate::asyncrt::mono_ms().saturating_sub(started),
+                    outcome = match &routed {
+                        Ok(Ok(Routed { route: Route::Local, .. })) => "local",
+                        Ok(Ok(_)) => "remote",
+                        Ok(Err(_)) => "error",
+                        Err(_) => "core stopped",
+                    },
+                    "the slow route resolved"
+                );
+                routed
+            }
+        };
+        let outcome = match routed {
             Ok(result) => RequestPathOutcome::Returned(result),
             Err(_) => RequestPathOutcome::ReplyChannelClosed,
         };
@@ -1796,6 +1843,8 @@ impl AppHandle {
         // Fork: the region label, the peer transport and the durability
         // spread.
         state["mesh"] = crate::mesh::state_json();
+        // Fork: waits that took more than a second, by kind.
+        state["waits"] = crate::waits::state_json();
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.
@@ -2912,6 +2961,9 @@ impl Actor {
                     _ => None,
                 };
                 let _ = reply.send(epoch);
+            }
+            Message::WaitReason { cell, reply } => {
+                let _ = reply.send(self.state.wait_reason(&cell));
             }
             Message::SampleLoad(metrics) if self.preserving => self.live_load.store_sample(metrics),
             Message::SampleLoad(metrics) => self.sample_load(metrics, out),
@@ -4339,7 +4391,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"swap_stand_downs\":{},\"parked_expired\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"rebalance_stood_down\":{},\"remote_route_refreshes\":{},\"swap_stand_downs\":{},\"parked_expired\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4356,6 +4408,7 @@ impl Actor {
             activity.handoff_failed,
             activity.rebalanced,
             activity.rebalance_failed,
+            activity.rebalance_stood_down,
             activity.remote_route_refreshes,
             activity.swap_stand_downs,
             activity.parked_expired,

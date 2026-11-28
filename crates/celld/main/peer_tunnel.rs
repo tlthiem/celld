@@ -450,6 +450,7 @@ fn inner_request(
 async fn send_inner(
     peer: &Peer<'_>,
     kind: &'static str,
+    scope: &str,
     build: impl Fn(TunnelBody) -> anyhow::Result<Request<TunnelBody>>,
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
@@ -471,8 +472,13 @@ async fn send_inner(
     };
     let mut body = Some(body);
     let mut pooled_attempt_failed = false;
+    let watch = AnswerWatch {
+        peer: peer.node,
+        kind,
+        scope,
+    };
     if let Some(sender) = checkout(&key) {
-        match send_on_tunnel(&key, sender, build(body.take().unwrap())?).await {
+        match send_on_tunnel(&key, sender, build(body.take().unwrap())?, &watch, true).await {
             Ok(response) => {
                 return Ok(response);
             }
@@ -485,7 +491,7 @@ async fn send_inner(
             }
         }
     }
-    let sender = match establish(peer, kind).await {
+    let sender = match establish_within_deadline(peer, kind, scope).await {
         Ok(sender) => sender,
         // The pooled attempt above may have written the request before it
         // failed, so only an establishment that was the first step of this
@@ -493,15 +499,110 @@ async fn send_inner(
         Err(error) if pooled_attempt_failed => return Err(error),
         Err(error) => return Err(error.context(TunnelNotEstablished)),
     };
-    send_on_tunnel(&key, sender, build(body.take().unwrap())?).await
+    send_on_tunnel(&key, sender, build(body.take().unwrap())?, &watch, false).await
+}
+
+/// Fork: the whole establishment has a deadline: the connection, the TLS
+/// handshake, the upgrade answer and the inner handshake.
+///
+/// The client's connect timeout covers the connection and TLS only. The
+/// upgrade answer had no bound: a peer that accepted the connection and did
+/// not answer (a listener whose accept loop is busy, an ingress that took
+/// the connection for a node that is not there yet) held the call until its
+/// caller gave up. No application request has left this node at that point,
+/// so the call is dispatched again, on a new connection, well inside the
+/// operation deadline.
+const ESTABLISH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(4);
+
+async fn establish_within_deadline(
+    peer: &Peer<'_>,
+    kind: &'static str,
+    scope: &str,
+) -> anyhow::Result<TunnelSender> {
+    let started = Instant::now();
+    let established = tokio::time::timeout(ESTABLISH_DEADLINE, establish(peer, kind)).await;
+    let elapsed = started.elapsed();
+    let outcome = match &established {
+        Ok(Ok(_)) => "established",
+        Ok(Err(_)) => "failed",
+        Err(_) => "timed out",
+    };
+    if established.is_err() {
+        celld::waits::count(&celld::waits::TUNNEL_TIMED_OUT);
+    }
+    if elapsed >= celld::waits::SLOW {
+        celld::waits::count(&celld::waits::TUNNEL_SLOW);
+        tracing::warn!(
+            event = "peer_tunnel_slow",
+            peer = peer.node,
+            origin = %celld::mesh::origin(peer.node, peer.addr),
+            kind,
+            scope,
+            outcome,
+            elapsed_ms = elapsed.as_millis() as u64,
+            "the tunnel to a peer took more than a second to establish"
+        );
+    }
+    match established {
+        Ok(Ok(sender)) => {
+            celld::waits::count(&celld::waits::TUNNELS_ESTABLISHED);
+            Ok(sender)
+        }
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(anyhow::anyhow!(
+            "tunnel establishment to {} took more than {}ms",
+            peer.node,
+            ESTABLISH_DEADLINE.as_millis()
+        )),
+    }
+}
+
+/// What the log line of a slow owner needs to say whose call it was.
+struct AnswerWatch<'a> {
+    peer: &'a str,
+    kind: &'static str,
+    scope: &'a str,
 }
 
 async fn send_on_tunnel(
     key: &str,
     mut sender: TunnelSender,
     request: Request<TunnelBody>,
+    watch: &AnswerWatch<'_>,
+    pooled: bool,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
-    let response = sender.send_request(request).await?;
+    // Fork: an owner that has not answered after a second is reported once,
+    // while the call still waits. The wait itself has no bound here: the
+    // request is on the wire, and the owner may be running it.
+    let started = Instant::now();
+    let answer = sender.send_request(request);
+    tokio::pin!(answer);
+    let response = match tokio::time::timeout(celld::waits::SLOW, &mut answer).await {
+        Ok(response) => response,
+        Err(_) => {
+            celld::waits::count(&celld::waits::OWNER_SLOW);
+            tracing::warn!(
+                event = "peer_answer_slow",
+                peer = watch.peer,
+                kind = watch.kind,
+                scope = watch.scope,
+                pooled,
+                "a forwarded call has waited more than a second for the owner's answer"
+            );
+            let response = answer.await;
+            tracing::warn!(
+                event = "peer_answer_ended",
+                peer = watch.peer,
+                kind = watch.kind,
+                scope = watch.scope,
+                pooled,
+                ok = response.is_ok(),
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "the slow forwarded call was answered"
+            );
+            response
+        }
+    }?;
     let reusable =
         (response.status() != StatusCode::SWITCHING_PROTOCOLS).then(|| (key.to_string(), sender));
     Ok(response.map(|body| PooledResponseBody { body, reusable }))
@@ -562,6 +663,7 @@ pub(crate) async fn fetch(
     send_inner(
         peer,
         "do",
+        &control.scope,
         |body| inner_request(control, &url, &method, &headers, body),
         body,
     )
@@ -650,6 +752,7 @@ pub(crate) async fn rpc(
     send_inner(
         peer,
         "rpc",
+        scope,
         |body| {
             let mut inner = Request::builder()
                 .method("POST")

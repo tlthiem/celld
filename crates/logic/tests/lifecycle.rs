@@ -53,6 +53,12 @@ struct Sim {
     withhold_stop: bool,
     withhold_restore: bool,
     withheld_stops: Vec<OpId>,
+    withhold_release: bool,
+    withheld_releases: Vec<OpId>,
+    withhold_adoption: bool,
+    withheld_adoptions: Vec<(OpId, Epoch)>,
+    /// Adoption searches the core started.
+    adoptions: usize,
 }
 
 impl Sim {
@@ -72,6 +78,11 @@ impl Sim {
             withhold_stop: false,
             withhold_restore: false,
             withheld_stops: Vec::new(),
+            withhold_release: false,
+            withheld_releases: Vec::new(),
+            withhold_adoption: false,
+            withheld_adoptions: Vec::new(),
+            adoptions: 0,
         }
     }
 
@@ -142,21 +153,25 @@ impl Sim {
                     Some(Event::RuntimeStopped { op })
                 }
             }
+            Effect::ReleaseOwner { op, .. } if self.withhold_release => {
+                self.withheld_releases.push(op);
+                None
+            }
             Effect::ReleaseOwner { op, .. } => Some(Event::OwnerReleased {
                 op,
                 result: Ok(CasOutcome::Applied),
             }),
             Effect::AdoptReleased {
                 op, released_epoch, ..
-            } => Some(Event::SuccessorAdopted {
-                op,
-                result: Ok(AdoptedCell {
-                    node: "node-b".into(),
-                    addr: "node-b:8081".into(),
-                    epoch: released_epoch + 1,
-                    peer_protocol: PEER_PROTOCOL,
-                }),
-            }),
+            } => {
+                self.adoptions += 1;
+                if self.withhold_adoption {
+                    self.withheld_adoptions.push((op, released_epoch));
+                    None
+                } else {
+                    Some(Self::adopted(op, released_epoch))
+                }
+            }
             Effect::CancelCellActivity {
                 cell,
                 requests,
@@ -174,6 +189,29 @@ impl Sim {
             }
             _ => None,
         }
+    }
+
+    fn adopted(op: OpId, released_epoch: Epoch) -> Event {
+        Event::SuccessorAdopted {
+            op,
+            result: Ok(AdoptedCell {
+                node: "node-b".into(),
+                addr: "node-b:8081".into(),
+                epoch: released_epoch + 1,
+                peer_protocol: PEER_PROTOCOL,
+            }),
+        }
+    }
+
+    /// Activate `cell`, then hibernate it: the record still names this node.
+    fn dormant(&mut self, cell: &str) {
+        self.resident(cell);
+        self.event(Event::Evict { cell: cell.into() });
+        assert!(
+            matches!(self.state.phase(cell), Some(Phase::Dormant { .. })),
+            "{:?}",
+            self.state.phase(cell)
+        );
     }
 
     /// Route one request and return its id. A parked request has no entry
@@ -806,4 +844,98 @@ fn a_forced_swap_still_cuts_its_regular_sockets() {
         .cuts
         .iter()
         .any(|(cell, sockets)| cell == "Room:a" && sockets == &vec![7]));
+}
+
+// ---- a balancing move and a request for its cell (0.6.3-fc.4) -----------
+
+fn sticky() -> Config {
+    Config {
+        ownership_on_evict: OwnershipOnEvict::Sticky,
+        ..config()
+    }
+}
+
+#[test]
+fn a_balancing_move_without_demand_hands_the_cell_to_a_peer() {
+    let mut sim = Sim::new(sticky());
+    sim.dormant("Room:a");
+    sim.event(Event::Rebalance { cells: 1 });
+    assert_eq!(sim.adoptions, 1);
+    assert!(matches!(
+        sim.state.phase("Room:a"),
+        Some(Phase::Remote { node, .. }) if node == "node-b"
+    ));
+    assert_eq!(sim.state.presence_snapshot().activity.rebalanced, 1);
+    assert_eq!(sim.state.presence_snapshot().activity.rebalance_stood_down, 0);
+}
+
+#[test]
+fn a_request_does_not_wait_for_a_balancing_move_to_find_a_successor() {
+    let mut sim = Sim::new(sticky());
+    sim.dormant("Room:a");
+    // The peer the move chose is leaving: nobody answers the search.
+    sim.withhold_adoption = true;
+    sim.event(Event::Rebalance { cells: 1 });
+    assert!(matches!(
+        sim.state.phase("Room:a"),
+        Some(Phase::Adopting { .. })
+    ));
+
+    // The record is released and unowned, so this node serves the request
+    // at once instead of parking it until the search ends.
+    let request = sim.request("Room:a");
+    assert_eq!(sim.route(request), Some(&Ok(Route::Local)));
+    assert!(matches!(
+        sim.state.phase("Room:a"),
+        Some(Phase::Resident { .. })
+    ));
+    assert_eq!(sim.state.presence_snapshot().activity.rebalance_stood_down, 1);
+
+    // The search answers late: there is no adoption left to complete, and
+    // the cell stays where the request put it.
+    let (op, released_epoch) = sim.withheld_adoptions[0];
+    sim.event(Sim::adopted(op, released_epoch));
+    assert!(matches!(
+        sim.state.phase("Room:a"),
+        Some(Phase::Resident { .. })
+    ));
+    assert_eq!(sim.state.presence_snapshot().activity.rebalanced, 0);
+    sim.finish(request);
+}
+
+#[test]
+fn a_request_during_the_release_write_cancels_the_search() {
+    let mut sim = Sim::new(sticky());
+    sim.dormant("Room:a");
+    sim.withhold_release = true;
+    sim.event(Event::Rebalance { cells: 1 });
+    // The release write is in flight: the request waits for its answer,
+    // because the record decides who owns the cell.
+    let request = sim.request("Room:a");
+    assert_eq!(sim.route(request), None);
+
+    let op = sim.withheld_releases[0];
+    sim.event(Event::OwnerReleased {
+        op,
+        result: Ok(CasOutcome::Applied),
+    });
+    assert_eq!(sim.adoptions, 0, "no search starts while a caller waits");
+    assert_eq!(sim.route(request), Some(&Ok(Route::Local)));
+    assert_eq!(sim.state.presence_snapshot().activity.rebalance_stood_down, 1);
+}
+
+#[test]
+fn a_drain_still_parks_requests_until_the_successor_has_the_cell() {
+    // A leaving node cannot serve the request itself: the stand-down is
+    // for balancing moves only.
+    let mut sim = Sim::new(sticky());
+    sim.dormant("Room:a");
+    sim.withhold_adoption = true;
+    sim.event(Event::ReleaseAll);
+    let request = sim.request("Room:a");
+    assert_eq!(sim.route(request), None);
+    let (op, released_epoch) = sim.withheld_adoptions[0];
+    sim.event(Sim::adopted(op, released_epoch));
+    assert!(matches!(sim.route(request), Some(Ok(Route::Remote { node, .. })) if node == "node-b"));
+    assert_eq!(sim.state.presence_snapshot().activity.rebalance_stood_down, 0);
 }

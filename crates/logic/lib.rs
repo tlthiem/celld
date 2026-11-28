@@ -1062,6 +1062,37 @@ impl State {
         self.cells.values().map(|cell| cell.websockets.len()).sum()
     }
 
+    /// Fork: what a request for `id` would wait for right now, for the log
+    /// line of a request that has waited too long: the phase and the
+    /// transition that holds it.
+    pub fn wait_reason(&self, id: &str) -> String {
+        let Some(cell) = self.cells.get(id) else {
+            return "unknown cell".into();
+        };
+        let mut reason = phase_name(&cell.phase).to_string();
+        if cell.quiescing {
+            reason.push_str(if cell.swapping {
+                ", quiescing for a deployment"
+            } else {
+                ", quiescing for a handoff"
+            });
+        }
+        if cell.releasing.is_some() {
+            reason.push_str(", releasing ownership");
+        }
+        if cell.handoff {
+            reason.push_str(", balancing move");
+        }
+        if self.draining {
+            reason.push_str(", node draining");
+        }
+        if !self.node_authoritative() {
+            reason.push_str(", node holds no lease");
+        }
+        reason.push_str(&format!(", {} parked", cell.requests.len()));
+        reason
+    }
+
     /// Sockets of this cell that a shutdown drain is closing in order.
     pub fn closing_websockets(&self, id: &str) -> usize {
         self.cells
@@ -1924,6 +1955,14 @@ impl State {
         if spec.epoch > 1 {
             self.activity.advanced_epochs = self.activity.advanced_epochs.saturating_add(1);
         }
+    }
+
+    /// Whether a real caller waits on `cell`. An ownership-only handoff
+    /// request is a peer's bookkeeping, not a caller.
+    fn has_callers(&self, cell: &Cell) -> bool {
+        cell.requests
+            .iter()
+            .any(|request| !self.handoff_requests.contains(request))
     }
 
     /// Whether a cell takes the handoff path: the node is draining, or a
@@ -3766,6 +3805,32 @@ impl State {
                     });
                 }
             }
+            Phase::Adopting { op, .. }
+                if !self.draining && cell.handoff && !self.handoff_requests.contains(&request) =>
+            {
+                let op = *op;
+                // Fork: a request for a cell in a balancing move ends the
+                // move. The record is already released, and the shell is
+                // still asking peers to acquire it: that search ends within
+                // milliseconds when a peer takes the cell, and at the
+                // operation deadline when the chosen peer is leaving, has
+                // just restarted, or does not answer. Parked behind it, the
+                // request waited that long for a cell nobody was serving.
+                // It takes the ordinary cold route now: the owner read
+                // finds the peer that acquired the cell in the meantime, or
+                // an unowned record that this node acquires again. The
+                // search's late answer finds no adoption to complete.
+                self.cell_ops.remove(&op);
+                self.adopting_cells.remove(&id);
+                cell.handoff = false;
+                self.activity.rebalance_stood_down =
+                    self.activity.rebalance_stood_down.saturating_add(1);
+                set_phase(&mut self.occupied, &mut cell, Phase::Inactive);
+                cell.requests.insert(request);
+                self.request_cells.insert(request, id.clone());
+                self.watch_parked(&id, &mut cell, effects);
+                self.admit_or_queue_activation(&id, &mut cell, ColdStart::ReadOwner, effects);
+            }
             Phase::Dormant { .. } if self.handoff_requests.contains(&request) => {
                 // The ownership-only handoff is complete already. Keep the
                 // synthetic request pending just long enough for the executor
@@ -5042,8 +5107,19 @@ impl State {
         let hands_off = self.hands_off(&cell);
         let settled = matches!(result, Ok(CasOutcome::Applied))
             || (hands_off && matches!(result, Ok(CasOutcome::Rejected)));
-        let adoption =
-            (settled && hands_off && released_epoch.is_some()).then(|| self.cell_op(&id));
+        // Fork: a balancing move never keeps a caller waiting. A request
+        // that arrived while the release was in flight is demand for the
+        // cell, and the search for a successor can take as long as the
+        // operation deadline when the chosen peer is leaving or busy. The
+        // record is released, so the request takes the ordinary path below
+        // and this node, or whoever holds the record by then, serves it.
+        let wanted = !self.draining && cell.handoff && self.has_callers(&cell);
+        if wanted {
+            self.activity.rebalance_stood_down =
+                self.activity.rebalance_stood_down.saturating_add(1);
+        }
+        let adoption = (settled && hands_off && !wanted && released_epoch.is_some())
+            .then(|| self.cell_op(&id));
         self.releasing_cells.remove(&id);
         if adoption.is_some() {
             self.adopting_cells.insert(id.clone());
