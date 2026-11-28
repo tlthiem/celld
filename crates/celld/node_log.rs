@@ -510,6 +510,19 @@ pub fn eviction_policy_from_env() -> anyhow::Result<celld_logic::log_evict::Evic
     })
 }
 
+/// Fork: the latency budget for a follower outside this node's region.
+/// Ten local budgets by default (250 ms): above the round trip between two
+/// continents, below a bucket proof. A value under the local budget is
+/// raised to it.
+fn remote_budget_ms(local_budget_ms: u64) -> u64 {
+    crate::env_vars::with_default(
+        "CELLD_LOG_EVICT_REMOTE_BUDGET_MS",
+        local_budget_ms.saturating_mul(10),
+    )
+    .unwrap_or_else(|_| local_budget_ms.saturating_mul(10))
+    .max(local_budget_ms)
+}
+
 // ── The record ──────────────────────────────────────────────────────────────
 //
 // Since the lease-fold, the log record LIVES in the node lease record:
@@ -2472,7 +2485,7 @@ struct SignedPeerTransport {
 impl SignedPeerTransport {
     fn new(auth: Arc<PeerAuth>) -> Self {
         Self {
-            http: reqwest::Client::builder()
+            http: crate::mesh::peer_client_builder()
                 .timeout(std::time::Duration::from_secs(10))
                 .tcp_nodelay(true)
                 .build()
@@ -2494,7 +2507,7 @@ impl LogTransport for SignedPeerTransport {
         Box<dyn std::future::Future<Output = anyhow::Result<bytes::Bytes>> + Send + 'a>,
     > {
         Box::pin(async move {
-            let mut builder = self.http.post(format!("http://{addr}{path}"));
+            let mut builder = self.http.post(crate::mesh::url(node, addr, path));
             if let Some(deadline) = deadline {
                 builder = builder.timeout(deadline);
             }
@@ -2527,12 +2540,12 @@ impl LogTransport for SignedPeerTransport {
             // peer HMAC, the 101 by the response validation — and the
             // upgraded byte channel inherits that establishment, which is
             // the same trust shape as every other authenticated connection.
-            let client = reqwest::Client::builder()
+            let client = crate::mesh::peer_client_builder()
                 .connect_timeout(std::time::Duration::from_secs(5))
                 .tcp_nodelay(true)
                 .build()?;
             let builder = client
-                .post(format!("http://{addr}{path}"))
+                .post(crate::mesh::url(node, addr, path))
                 .header(hyper::header::CONNECTION, "upgrade")
                 .header(hyper::header::UPGRADE, "celld-log-stream");
             let request = self.auth.sign(builder, "POST", path, &[], node)?;
@@ -2744,6 +2757,12 @@ pub struct FleetShipper {
     /// The stream window, when `CELLD_LOG_WINDOW` enables it. `None` keeps
     /// the round-bounded ship loop unchanged.
     stream: Option<Arc<StreamWindow>>,
+    /// Fork: the members outside this node's region. The ensemble is
+    /// write-all, so one such member puts every fleet proof outside the
+    /// region, and the latency rule judges it against a WAN budget.
+    outside: BTreeSet<String>,
+    /// Each member with its region label, for `/state`.
+    member_labels: Vec<(String, Option<String>)>,
 }
 
 impl crate::ltx_repl::Shipper for FleetShipper {
@@ -2775,6 +2794,11 @@ impl crate::ltx_repl::Shipper for FleetShipper {
 }
 
 impl FleetShipper {
+    /// Fork: each member with its region label, for `/state`.
+    fn member_regions(&self) -> Vec<(String, Option<String>)> {
+        self.member_labels.clone()
+    }
+
     fn degrade(&self, why: &str) {
         degrade_shared(&self.degraded, self.epoch, why);
     }
@@ -3885,6 +3909,7 @@ impl FleetShipper {
                         return crate::ltx_repl::ShipCompletion::reserved(None, outstanding);
                     }
                 }
+                crate::mesh::count_fleet_proof();
                 return crate::ltx_repl::ShipCompletion::reserved(Some(last), outstanding);
             }
             degrade_shared(&degraded, epoch, "member append failed");
@@ -3964,6 +3989,12 @@ pub struct NodeLogManager {
     /// the quarantine out. Outlives every shipper swap.
     health: Arc<Mutex<celld_logic::log_evict::FollowerHealth>>,
     policy: Arc<celld_logic::log_evict::EvictionPolicy>,
+    /// Fork: the same policy with the WAN budget, for a follower outside
+    /// this node's region (`CELLD_LOG_EVICT_REMOTE_BUDGET_MS`).
+    remote_policy: Arc<celld_logic::log_evict::EvictionPolicy>,
+    /// When this node last said that the spread rule leaves it without an
+    /// ensemble, monotonic ms.
+    spread_wait_logged_ms: std::sync::atomic::AtomicU64,
     /// A correlated member stall latched self-suspicion: every ensemble
     /// member stuck at once means our own connectivity is the suspect,
     /// so recruitment parks — no reopen CAS churn into a partition —
@@ -4466,6 +4497,11 @@ impl NodeLogManager {
             bundle_gc_cursor: tokio::sync::Mutex::new(None),
             bundle_cache: tokio::sync::Mutex::new(None),
             health: Arc::new(Mutex::new(celld_logic::log_evict::FollowerHealth::default())),
+            remote_policy: Arc::new(celld_logic::log_evict::EvictionPolicy {
+                budget_ms: remote_budget_ms(policy.budget_ms),
+                ..policy.clone()
+            }),
+            spread_wait_logged_ms: std::sync::atomic::AtomicU64::new(0),
             policy: Arc::new(policy),
             suspect_self: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shortfall_logged_ms: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -4605,14 +4641,26 @@ impl NodeLogManager {
             return false;
         }
         for member in &members {
-            if health.verdict(&self.policy, member, &members, now)
+            // Fork: a follower in another region answers across a WAN, and
+            // the local budget would evict every healthy follower that is
+            // 30 ms away. It is judged against the WAN budget. The sibling
+            // comparison stays as it is: a slow leader slows every member,
+            // and that must evict nobody.
+            let remote = shipper.outside.contains(member);
+            let siblings = &members;
+            let policy = if remote {
+                &self.remote_policy
+            } else {
+                &self.policy
+            };
+            if health.verdict(policy, member, siblings, now)
                 == celld_logic::log_evict::Verdict::Evict
             {
                 // The evidence is a second, idempotent read of the same
                 // ledger at the same instant: the eviction path is rare,
                 // and the decision entry stays the one the DST drives.
-                let (_, detail) = health.verdict_detailed(&self.policy, member, &members, now);
-                health.evicted(&self.policy, member, now);
+                let (_, detail) = health.verdict_detailed(policy, member, siblings, now);
+                health.evicted(policy, member, now);
                 drop(health);
                 // The evidence, not just the sentence: which rule, and the
                 // numbers it saw. Reconstructing this after the fact from
@@ -4628,8 +4676,9 @@ impl NodeLogManager {
                     sibling_median_ms = detail.sibling_median_ms,
                     threshold_ms = detail.threshold_ms,
                     suspect_ms = detail.suspect_ms,
-                    backstop_ms = self.policy.backstop_ms,
-                    budget_ms = self.policy.budget_ms,
+                    backstop_ms = policy.backstop_ms,
+                    budget_ms = policy.budget_ms,
+                    outside_region = remote,
                     "gray follower evicted"
                 );
                 shipper.degrade(&format!("gray follower {member} evicted"));
@@ -5693,6 +5742,36 @@ impl NodeLogManager {
         }
     }
 
+    /// Fork: whether the installed ensemble holds a follower outside this
+    /// node's region.
+    fn ensemble_holds_outside_member(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|shipper| !shipper.outside.is_empty())
+    }
+
+    /// Fork: say that the spread rule leaves this node without an ensemble,
+    /// at most once every five minutes. The writes are correct and slower,
+    /// and without this line nothing explains the latency.
+    fn report_spread_wait(&self, in_region_peers: usize, now_ms: u64) {
+        const REPORT_INTERVAL_MS: u64 = 300_000;
+        let last = self.spread_wait_logged_ms.load(Ordering::SeqCst);
+        if last != 0 && now_ms.saturating_sub(last) < REPORT_INTERVAL_MS {
+            return;
+        }
+        self.spread_wait_logged_ms
+            .store(now_ms.max(1), Ordering::SeqCst);
+        warn!(
+            event = "durability_spread_waits_for_bucket",
+            node_region = crate::mesh::region_name(),
+            in_region_peers,
+            "durability spread `region`: no follower outside this region is \
+             available, so writes wait for the bucket"
+        );
+    }
+
     /// Followers in the installed ensemble, whether or not it is active.
     fn ensemble_width(&self) -> usize {
         self.inner
@@ -5740,7 +5819,17 @@ impl NodeLogManager {
         // tail had one witness on a three-node fleet (denoland/celld#245).
         // The width check below returns before any change when no further
         // peer is eligible, so the cost is one peer listing per tick.
-        if self.healthy() && self.ensemble_width() >= RECRUIT_FOLLOWERS {
+        //
+        // Fork: a node with a region label keeps reading peers, because a
+        // second region that comes alive changes the spread rule, and an
+        // ensemble that was complete under the old rule is not under the
+        // new one.
+        let own_region = crate::mesh::region();
+        let spread_setting = crate::mesh::spread_setting();
+        let spread_can_change = own_region.is_some()
+            && spread_setting != celld_logic::region::SpreadSetting::Any
+            && !self.ensemble_holds_outside_member();
+        if self.healthy() && self.ensemble_width() >= RECRUIT_FOLLOWERS && !spread_can_change {
             return Ok(());
         }
         // Self-suspicion parks recruitment: opening epochs into our own
@@ -5759,7 +5848,20 @@ impl NodeLogManager {
             .iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             .count();
-        let members: Vec<Member> = peers
+        // Fork: the spread rule. With `region`, an ensemble holds a follower
+        // outside this node's region or does not exist; the ensemble is
+        // write-all, so that one member puts every fleet proof outside the
+        // region. `auto` asks for it while a live peer carries another
+        // label. Without labels this selects the first two peers, as before.
+        let spread = celld_logic::region::effective_spread(
+            spread_setting,
+            own_region,
+            peers
+                .iter()
+                .filter(|peer| peer.node != self.node && peer.expires_ms > now)
+                .map(|peer| peer.region.as_deref()),
+        );
+        let eligible: Vec<celld_logic::CapacityPeer> = peers
             .into_iter()
             .filter(|peer| peer.node != self.node && peer.expires_ms > now)
             // Only a follower that cannot serve appends at all sits out a
@@ -5767,13 +5869,37 @@ impl NodeLogManager {
             // latency rule can judge it again and the swap rate cap is what
             // bounds flapping.
             .filter(|peer| !self.health.lock().unwrap().quarantined(&peer.node, mono))
-            // Replication factor and the in-sync floor are separate numbers:
-            // recruit to the target, serve on one.
-            .take(RECRUIT_FOLLOWERS)
+            .collect();
+        let candidates: Vec<(String, Option<String>)> = eligible
+            .iter()
+            .map(|peer| (peer.node.clone(), peer.region.clone()))
+            .collect();
+        // Replication factor and the in-sync floor are separate numbers:
+        // recruit to the target, serve on one.
+        let chosen = celld_logic::region::select_followers(
+            spread,
+            own_region,
+            &candidates,
+            RECRUIT_FOLLOWERS,
+        );
+        let members: Vec<Member> = chosen
+            .iter()
+            .filter_map(|node| eligible.iter().find(|peer| peer.node == *node))
             .map(|peer| Member {
-                node: peer.node,
-                addr: peer.addr,
+                node: peer.node.clone(),
+                addr: peer.addr.clone(),
             })
+            .collect();
+        let outside: BTreeSet<String> = eligible
+            .iter()
+            .filter(|peer| chosen.contains(&peer.node))
+            .filter(|peer| celld_logic::region::outside(own_region, peer.region.as_deref()))
+            .map(|peer| peer.node.clone())
+            .collect();
+        let member_regions: Vec<(String, Option<String>)> = candidates
+            .iter()
+            .filter(|(node, _)| chosen.contains(node))
+            .cloned()
             .collect();
         // Peer discovery is intentionally outside the transition guard.
         // Recheck the lifecycle after that await, then keep the snapshot,
@@ -5785,9 +5911,24 @@ impl NodeLogManager {
         {
             let inner = self.inner.lock().unwrap().clone();
             if let Some(current) = inner {
+                // Fork: an ensemble without a member outside the region may
+                // not issue fleet proofs under `region`, whatever its width.
+                let satisfies = match spread {
+                    celld_logic::region::Spread::Any => true,
+                    celld_logic::region::Spread::Region => !current.outside.is_empty(),
+                };
                 // Same strength available: nothing to improve.
-                if current.is_active() && members.len() <= current.members.len() {
+                if current.is_active() && satisfies && members.len() <= current.members.len() {
+                    crate::mesh::report_spread(spread, current.member_regions(), false);
                     return Ok(());
+                }
+                if current.is_active() && !satisfies {
+                    warn!(
+                        epoch = current.epoch,
+                        node_region = crate::mesh::region_name(),
+                        "the log ensemble holds no follower outside this region; \
+                         fleet proofs stop until one joins"
+                    );
                 }
                 // Deactivate first: acks fall to the bucket and pacing
                 // stops, so the drain below converges.
@@ -5806,7 +5947,14 @@ impl NodeLogManager {
             }
         }
         if members.is_empty() {
-            self.report_fleet_shortfall(live_peers, mono);
+            if spread == celld_logic::region::Spread::Region && !candidates.is_empty() {
+                // Peers exist, and none of them is outside this region.
+                crate::mesh::report_spread(spread, Vec::new(), true);
+                self.report_spread_wait(candidates.len(), mono);
+            } else {
+                crate::mesh::report_spread(spread, Vec::new(), false);
+                self.report_fleet_shortfall(live_peers, mono);
+            }
             return Ok(());
         }
         if !self.ltx.all_fragment_rows_tiered() {
@@ -5864,8 +6012,12 @@ impl NodeLogManager {
         info!(
             epoch = record.epoch,
             members = ?record.ensemble,
+            node_region = crate::mesh::region_name(),
+            spread = spread.name(),
+            outside_region = ?outside,
             "log ensemble open; fleet acks enabled"
         );
+        crate::mesh::report_spread(spread, member_regions.clone(), false);
         self.health.lock().unwrap().reset();
         // An unset override selects the adaptive deadline; a set value is
         // the lab's fixed override, and 0 disables hedging entirely.
@@ -5947,6 +6099,8 @@ impl NodeLogManager {
             outstanding: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             policy: self.policy.clone(),
             stream,
+            outside,
+            member_labels: member_regions,
         }));
         // The successor record and its in-memory shipper form one state
         // transition. Keep shutdown excluded until both values are visible.

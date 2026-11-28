@@ -752,7 +752,7 @@ async fn send_peer_abort(
         celld::js::request_id_string(request)
     );
     let request = auth.sign(
-        http.post(format!("http://{addr}{path}")),
+        http.post(celld::mesh::url(&node, &addr, &path)),
         "POST",
         &path,
         &[],
@@ -2968,6 +2968,75 @@ async fn handle_public(
     Ok(result)
 }
 
+/// The reserved-cell route, `/runtime/<SCOPE>`: the operator CLIs' way in,
+/// behind the fleet authentication. Served on the internal listener and on
+/// the peer listener.
+async fn internal_runtime(request: Request<Incoming>, app: AppHandle, path: &str) -> HttpReply {
+    let scope = path
+        .strip_prefix("/runtime/")
+        .expect("matched the prefix")
+        .to_string();
+    if !celld_logic::cell::valid_cell_scope(&scope) {
+        return peer_response(malformed_scope());
+    }
+    // The mirror of `/do/`'s refusal: that route serves every ordinary
+    // Durable Object and no reserved one, this route serves the
+    // reserved ones and nothing else. Without the check, a signed
+    // request could drive a user's Durable Object through a route
+    // whose only contract is an operator protocol.
+    if !celld::deploy::is_reserved_scope(&scope) {
+        return peer_response(response(
+            StatusCode::FORBIDDEN,
+            "{\"error\":\"only a runtime class is served on /runtime/; use /do/ for a Durable Object\"}",
+        ));
+    }
+    let operator_query = request.uri().query().map(str::to_owned);
+    let method = request.method().clone();
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
+    let request_headers = request.headers().clone();
+    let body = match collect_limited_body(request.into_body(), MAX_PEER_PROTOCOL_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(error) => return peer_response(body_read_error("operator cell", error)),
+    };
+    if let Err(error) = app.peer_auth.verify(
+        &method,
+        &path_and_query,
+        &request_headers,
+        &body,
+        app.peer_auth.source(),
+    ) {
+        return peer_response(response(error.status(), error.message()));
+    }
+    let mut name = None;
+    for (key, value) in
+        url::form_urlencoded::parse(operator_query.as_deref().unwrap_or_default().as_bytes())
+    {
+        if key != "name" || name.is_some() || value.is_empty() {
+            return peer_response(response(
+                StatusCode::BAD_REQUEST,
+                "{\"error\":\"invalid operator query\"}",
+            ));
+        }
+        name = Some(value.into_owned());
+    }
+    // A Queue needs its name before its constructor chooses a
+    // consumer. The runtime also proves that this name hashes to the
+    // requested scope before it exposes the identity to JavaScript.
+    dispatch_cell_fetch(
+        &app,
+        scope,
+        name,
+        "http://cell/".to_string(),
+        "POST".to_string(),
+        celld::js::RequestBody::Bytes(body),
+        vec![("content-type".to_string(), "application/json".to_string())],
+    )
+    .await
+}
+
 async fn handle_internal(
     request: Request<Incoming>,
     app: AppHandle,
@@ -3038,71 +3107,7 @@ async fn handle_internal(
         // with the v0.4.0 stop-the-world upgrade; the CLI in this tree sends
         // `/runtime/`.)
         _ if path.starts_with("/runtime/") && app.runtime.is_some() => {
-            let scope = path
-                .strip_prefix("/runtime/")
-                .expect("matched the prefix")
-                .to_string();
-            if !celld_logic::cell::valid_cell_scope(&scope) {
-                return Ok(peer_response(malformed_scope()));
-            }
-            // The mirror of `/do/`'s refusal: that route serves every ordinary
-            // Durable Object and no reserved one, this route serves the
-            // reserved ones and nothing else. Without the check, a signed
-            // request could drive a user's Durable Object through a route
-            // whose only contract is an operator protocol.
-            if !celld::deploy::is_reserved_scope(&scope) {
-                return Ok(peer_response(response(
-                    StatusCode::FORBIDDEN,
-                    "{\"error\":\"only a runtime class is served on /runtime/; use /do/ for a Durable Object\"}",
-                )));
-            }
-            let operator_query = request.uri().query().map(str::to_owned);
-            let method = request.method().clone();
-            let path_and_query = request
-                .uri()
-                .path_and_query()
-                .map_or_else(|| request.uri().path().to_string(), ToString::to_string);
-            let request_headers = request.headers().clone();
-            let body = match collect_limited_body(request.into_body(), MAX_PEER_PROTOCOL_BODY_BYTES)
-                .await
-            {
-                Ok(body) => body,
-                Err(error) => return Ok(peer_response(body_read_error("operator cell", error))),
-            };
-            if let Err(error) = app.peer_auth.verify(
-                &method,
-                &path_and_query,
-                &request_headers,
-                &body,
-                app.peer_auth.source(),
-            ) {
-                return Ok(peer_response(response(error.status(), error.message())));
-            }
-            let mut name = None;
-            for (key, value) in url::form_urlencoded::parse(
-                operator_query.as_deref().unwrap_or_default().as_bytes(),
-            ) {
-                if key != "name" || name.is_some() || value.is_empty() {
-                    return Ok(peer_response(response(
-                        StatusCode::BAD_REQUEST,
-                        "{\"error\":\"invalid operator query\"}",
-                    )));
-                }
-                name = Some(value.into_owned());
-            }
-            // A Queue needs its name before its constructor chooses a
-            // consumer. The runtime also proves that this name hashes to the
-            // requested scope before it exposes the identity to JavaScript.
-            dispatch_cell_fetch(
-                &app,
-                scope,
-                name,
-                "http://cell/".to_string(),
-                "POST".to_string(),
-                celld::js::RequestBody::Bytes(body),
-                vec![("content-type".to_string(), "application/json".to_string())],
-            )
-            .await
+            internal_runtime(request, app, &path).await
         }
         _ if do_scope.is_some() && app.runtime.is_some() => {
             let runtime = app.runtime.as_ref().expect("checked runtime");
@@ -3238,6 +3243,10 @@ enum HttpSurface {
     Public,
     Internal,
     Recovery,
+    /// Fork: the TLS peer listener (`--peer-listen`).
+    Peer,
+    /// The peer listener before this node holds a lease.
+    PeerRecovery,
 }
 
 impl HttpSurface {
@@ -3246,7 +3255,13 @@ impl HttpSurface {
             Self::Public => "public",
             Self::Internal => "internal",
             Self::Recovery => "recovery",
+            Self::Peer => "peer",
+            Self::PeerRecovery => "peer_recovery",
         }
+    }
+
+    fn is_peer(self) -> bool {
+        matches!(self, Self::Peer | Self::PeerRecovery)
     }
 }
 
@@ -3352,7 +3367,7 @@ fn serve_http_connection(
     surface: HttpSurface,
     app: AppHandle,
     shutdown: mpsc::UnboundedSender<ShutdownMode>,
-    mut connection_drain: watch::Receiver<bool>,
+    connection_drain: watch::Receiver<bool>,
     connection_grace: std::time::Duration,
 ) -> ConnectionFuture {
     // Nagle + delayed-ACK stalls small request/response exchanges by tens
@@ -3360,68 +3375,167 @@ fn serve_http_connection(
     // ~70 ms floor on a sub-millisecond VPC path). Responses must leave
     // when written, on every surface.
     let _ = stream.set_nodelay(true);
+    let peer = stream.peer_addr().ok();
+    // Fork: the peer listener. A stranger holds a slot of a fixed pool until
+    // the first request proves the fleet secret. A connection beyond the
+    // pool is closed here, before it costs a task.
+    let gate = if surface.is_peer() {
+        match peer.and_then(|address| peer_listener::PeerGate::admit(address.ip())) {
+            Some(gate) => Some(gate),
+            None => return Box::pin(async {}),
+        }
+    } else {
+        None
+    };
     Box::pin(async move {
-        let peer = stream.peer_addr().ok();
         // Serve on the runtime, not on this task. `main` drives its loop with
         // `block_on`, so serving there put every connection on one core.
         // Awaiting the spawned task keeps shutdown tracking unchanged.
         let served = tokio::spawn(async move {
-            let connection_requests = ConnectionWorkerRequests::default();
-            let service_requests = connection_requests.clone();
-            let service = service_fn(move |request| {
-                let app = app.clone();
-                let shutdown = shutdown.clone();
-                let service_requests = service_requests.clone();
-                async move {
-                    match surface {
-                        HttpSurface::Public => handle_public(request, app, service_requests).await,
-                        HttpSurface::Internal => handle_internal(request, app, shutdown).await,
-                        HttpSurface::Recovery => {
-                            let path = request.uri().path().to_string();
-                            Ok(match path.as_str() {
-                                "/peer/log/seal" | "/peer/log/tail" => {
-                                    internal_log(request, app, path).await
-                                }
-                                _ => response(
-                                    StatusCode::SERVICE_UNAVAILABLE,
-                                    "predecessor recovery in progress",
-                                ),
-                            })
-                        }
-                    }
-                }
-            });
-            let connection = http1::Builder::new()
-                // Reclaim a connection that never sends a complete request
-                // head. The timeout also bounds an idle keep-alive waiting
-                // for its next request.
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(std::time::Duration::from_secs(30))
-                .serve_connection(TokioIo::new(stream), service)
-                .with_upgrades();
-            tokio::pin!(connection);
-            let result = celld::asyncrt::select! {
-                result = &mut connection => Some(result),
-                _ = connection_drain.changed() => {
-                    connection.as_mut().graceful_shutdown();
-                    tokio::time::timeout(connection_grace, &mut connection)
-                        .await
-                        .ok()
+            if !surface.is_peer() {
+                serve_http_io(
+                    stream,
+                    surface,
+                    app,
+                    shutdown,
+                    connection_drain,
+                    connection_grace,
+                    peer,
+                    None,
+                )
+                .await;
+                return;
+            }
+            // The TLS handshake runs inside the deadline of the slot.
+            let (Some(gate), Some(acceptor)) = (gate, celld::mesh::acceptor()) else {
+                return;
+            };
+            let handshake = tokio::time::timeout(
+                peer_listener::UNAUTHENTICATED_DEADLINE,
+                acceptor.accept(stream),
+            )
+            .await;
+            let stream = match handshake {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) | Err(_) => {
+                    celld::mesh::HANDSHAKES_FAILED.fetch_add(1, Ordering::Relaxed);
+                    return;
                 }
             };
-            connection_requests.abort_all();
-            match result {
-                Some(Err(error)) => record_connection_error(&error, surface, peer),
-                None => tracing::warn!(
-                    event = "connection_drain_forced",
-                    grace_ms = connection_grace.as_millis(),
-                    "forced an HTTP connection closed after its graceful drain"
-                ),
-                Some(Ok(())) => {}
-            }
+            serve_http_io(
+                stream,
+                surface,
+                app,
+                shutdown,
+                connection_drain,
+                connection_grace,
+                peer,
+                Some(gate),
+            )
+            .await;
         });
         let _ = served.await;
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_http_io<I>(
+    stream: I,
+    surface: HttpSurface,
+    app: AppHandle,
+    shutdown: mpsc::UnboundedSender<ShutdownMode>,
+    mut connection_drain: watch::Receiver<bool>,
+    connection_grace: std::time::Duration,
+    peer: Option<std::net::SocketAddr>,
+    gate: Option<Arc<peer_listener::PeerGate>>,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let connection_requests = ConnectionWorkerRequests::default();
+    let service_requests = connection_requests.clone();
+    let service_gate = gate.clone();
+    let service = service_fn(move |request| {
+        let app = app.clone();
+        let shutdown = shutdown.clone();
+        let service_requests = service_requests.clone();
+        let gate = service_gate.clone();
+        async move {
+            match surface {
+                HttpSurface::Public => handle_public(request, app, service_requests).await,
+                HttpSurface::Internal => handle_internal(request, app, shutdown).await,
+                HttpSurface::Recovery => {
+                    let path = request.uri().path().to_string();
+                    Ok(match path.as_str() {
+                        "/peer/log/seal" | "/peer/log/tail" => {
+                            internal_log(request, app, path).await
+                        }
+                        _ => response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "predecessor recovery in progress",
+                        ),
+                    })
+                }
+                HttpSurface::Peer | HttpSurface::PeerRecovery => {
+                    let gate = gate.expect("a peer connection has a gate");
+                    peer_listener::handle_peer(
+                        request,
+                        app,
+                        matches!(surface, HttpSurface::PeerRecovery),
+                        gate,
+                    )
+                    .await
+                }
+            }
+        }
+    });
+    let mut builder = http1::Builder::new();
+    builder
+        // Reclaim a connection that never sends a complete request
+        // head. The timeout also bounds an idle keep-alive waiting
+        // for its next request.
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(std::time::Duration::from_secs(30));
+    if surface.is_peer() {
+        builder.max_buf_size(peer_listener::MAX_HEAD_BYTES);
+    }
+    let connection = builder
+        .serve_connection(TokioIo::new(stream), service)
+        .with_upgrades();
+    tokio::pin!(connection);
+    let unauthenticated = async {
+        match &gate {
+            Some(gate) => gate.unauthenticated_too_long().await,
+            None => std::future::pending().await,
+        }
+    };
+    let result = celld::asyncrt::select! {
+        result = &mut connection => Some(result),
+        _ = connection_drain.changed() => {
+            connection.as_mut().graceful_shutdown();
+            tokio::time::timeout(connection_grace, &mut connection)
+                .await
+                .ok()
+        }
+        _ = unauthenticated => {
+            // No request proved the fleet secret in time. Drop the
+            // connection; nothing ran on it.
+            celld::mesh::UNAUTHENTICATED.fetch_add(1, Ordering::Relaxed);
+            Some(Ok(()))
+        }
+    };
+    connection_requests.abort_all();
+    match result {
+        // A stranger's broken request on the peer listener is not this
+        // node's error, and it must not be able to write this node's log.
+        Some(Err(_)) if gate.is_some() => {}
+        Some(Err(error)) => record_connection_error(&error, surface, peer),
+        None => tracing::warn!(
+            event = "connection_drain_forced",
+            grace_ms = connection_grace.as_millis(),
+            "forced an HTTP connection closed after its graceful drain"
+        ),
+        Some(Ok(())) => {}
+    }
 }
 
 /// Serve the surviving follower disks before recovering this node's own
@@ -3432,12 +3546,14 @@ fn serve_http_connection(
 /// lease yet, so neither application work nor new log appends can run.
 async fn recover_with_follower_listener(
     listener: &tokio::net::TcpListener,
+    peer_listener: Option<&tokio::net::TcpListener>,
     app: AppHandle,
     recovery: impl std::future::Future<Output = anyhow::Result<()>>,
 ) -> anyhow::Result<()> {
     let (drain_tx, drain_rx) = watch::channel(false);
     let (shutdown_tx, _shutdown_rx) = mpsc::unbounded_channel();
     let mut connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
+    let mut peer_accept = peer_listener::AcceptPace::default();
     tokio::pin!(recovery);
     let result = loop {
         celld::asyncrt::select! {
@@ -3455,6 +3571,21 @@ async fn recover_with_follower_listener(
                     Err(error) => break Err(error.into()),
                 }
             }
+            // Fork: a peer in another datacenter reaches the follower disks
+            // only through the peer listener.
+            accepted = peer_accept.accept(peer_listener) => {
+                peer_accept.settled(accepted.as_ref().err());
+                if let Ok((stream, _)) = accepted {
+                    connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::PeerRecovery,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        drain_rx.clone(),
+                        CONNECTION_DRAIN_GRACE,
+                    ));
+                }
+            }
             Some(()) = connections.next(), if !connections.is_empty() => {}
         }
     };
@@ -3466,6 +3597,8 @@ async fn recover_with_follower_listener(
 }
 #[path = "main/cli.rs"]
 mod cli;
+#[path = "main/peer_listener.rs"]
+mod peer_listener;
 use cli::{action_from_process, print_help, Action};
 
 #[cfg(all(test, celld_internal_tests))]
@@ -3483,6 +3616,9 @@ fn shutdown_accept_failure_test_action() -> Action {
         internal_listen: celld::startup::Listen::LoopbackEphemeral,
         advertise: None,
         unsafe_public_advertise: false,
+        node_region: None,
+        peer_listen: None,
+        peer_advertise: None,
         trust_forwarded_headers: false,
         dev_store: None,
     })
@@ -3718,6 +3854,9 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 &settings.region,
                 managed_storage.as_ref(),
             )?;
+            // Fork: with a region label and CELLD_PEER_TLS=cross-region,
+            // diagnose reaches the nodes of that region as a node there does.
+            celld::mesh::install_operator(settings.node_region.clone())?;
             return fleet::diagnose(
                 &client,
                 peers,
@@ -3767,6 +3906,25 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let listen = ingress.listen.to_string();
     let listener = ingress.listener;
     let internal_listener = internal.listener;
+    // Fork: the region label, the durability spread, and the TLS peer
+    // listener. The listener is bound here with the other two, before any
+    // storage or V8 work, and TLS dialing is switched on before the first
+    // peer client is built.
+    celld::mesh::install_node(
+        settings.node_region.clone(),
+        celld::mesh::spread_from_environment()?,
+        celld::mesh::tls_scope_from_environment()?,
+    )?;
+    let peer_bound = match settings.peer_listen.as_deref() {
+        Some(peer_listen) => {
+            let bound =
+                celld::startup::bind_peer_listener(peer_listen, settings.peer_advertise.as_deref())
+                    .await?;
+            celld::mesh::enable_tls_dialing();
+            Some(bound)
+        }
+        None => None,
+    };
     let mut adapter_credential_version = None;
     let managed_storage = if settings.control_plane {
         if let Some(spec) = settings.bucket.take() {
@@ -4250,10 +4408,30 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         };
         celld::telemetry::init(config, sink_bucket, node.clone(), settings.region.clone())?;
     }
+    // Fork: this process's peer listener key and certificate. Created after
+    // the fleet secret is read, because the certificate carries a proof
+    // under it, and before the actor exists, because the first lease
+    // publishes the key's fingerprint.
+    if let Some(bound) = &peer_bound {
+        anyhow::ensure!(
+            settings.bucket.is_some(),
+            "--peer-listen needs a fleet bucket: the bucket holds the fleet secret and the \
+             leases that peers verify this node against"
+        );
+        let identity = celld::mesh::install_identity(&peer_key, &node, &bound.advertise)?;
+        tracing::info!(
+            event = "peer_listener",
+            listen = %bound.listen,
+            advertise = %identity.advertise,
+            spki_sha256 = %identity.spki_sha256,
+            node_region = celld::mesh::region_name(),
+            "TLS peer listener ready"
+        );
+    }
     let peer_auth = Arc::new(PeerAuth::new(peer_key, node.clone())?);
     // Connect-only timeout: a peer request may legitimately run through a
     // restore, but a handshake that never completes provably ran nothing.
-    let peer_http = reqwest::Client::builder()
+    let peer_http = celld::mesh::peer_client_builder()
         .connect_timeout(PEER_CONNECT_TIMEOUT)
         // Nagle against delayed ACKs costs tens of milliseconds on every
         // multi-segment peer body. Peer requests are latency-bound, so the
@@ -4324,6 +4502,49 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let fleet_bucket = ready_ownership
         .as_ref()
         .map(|ownership| ownership.bucket_client());
+    // Fork: say once which live peers this node reaches without TLS while
+    // one side of the pair has a peer listener. A fleet in the middle of
+    // enabling its listeners node by node is the ordinary case.
+    if let Some(ownership) = &ready_ownership {
+        let ownership = ownership.clone();
+        let own = node.clone();
+        tokio::spawn(async move {
+            let Ok(peers) = ownership.read_capacity_peers().await else {
+                return;
+            };
+            let now = celld::ownership_store::now_ms();
+            for peer in peers
+                .iter()
+                .filter(|peer| peer.node != own && peer.expires_ms > now)
+            {
+                if let Some(note) = celld::mesh::mixed_transport_note(
+                    celld::mesh::region(),
+                    &peer.node,
+                    &peer.addr,
+                    peer.region.as_deref(),
+                ) {
+                    tracing::warn!(
+                        event = "peer_transport_mixed",
+                        peer = %peer.node,
+                        node_region = celld::mesh::region_name(),
+                        "{note}"
+                    );
+                }
+            }
+        });
+    }
+    // Fork: a peer that presents a key its lease does not publish has
+    // restarted, or this node holds an old lease. Read that lease again.
+    if let (Some(ownership), true) = (&ready_ownership, celld::mesh::tls_dialing()) {
+        let ownership = ownership.clone();
+        let runtime = tokio::runtime::Handle::current();
+        celld::mesh::install_lease_refresher(move |node| {
+            let ownership = ownership.clone();
+            runtime.spawn(async move {
+                let _ = ownership.read_node_lease(&node).await;
+            });
+        });
+    }
     let explorer_replication = runtime.as_ref().and_then(|runtime| runtime.replication());
     let local_cache_replication = explorer_replication.clone();
     let (websocket_tx, mut websocket_rx) = mpsc::unbounded_channel();
@@ -4440,7 +4661,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // and exits on exhaustion. Serve the retained follower disks
             // throughout the ladder, including retry backoffs, so a fleet
             // restart can recover without waiting for another node's lease.
-            recover_with_follower_listener(&internal_listener, app.clone(), async {
+            let peers = peer_bound.as_ref().map(|bound| &bound.listener);
+            recover_with_follower_listener(&internal_listener, peers, app.clone(), async {
                 let ttl_backoff =
                     std::time::Duration::from_millis(actor.lease_spec.ttl_ms.max(1_000));
                 let mut recovered = Ok(());
@@ -4889,6 +5111,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         internal_listener.local_addr()?,
         app.advertise
     ))?;
+    if let Some(bound) = &peer_bound {
+        celld::cli_output::Output::new(celld::cli_output::Format::Text).line(format_args!(
+            "celld peer listening on {} (tls, advertise={}, region={})",
+            bound.listen,
+            bound.advertise,
+            celld::mesh::region_name()
+        ))?;
+    }
+    let peer_listener_socket = peer_bound.map(|bound| bound.listener);
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel();
     #[cfg(all(test, celld_internal_tests))]
     if shutdown_accept_failure_test_active {
@@ -4923,6 +5154,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         LOCAL_CACHE_PRUNE_PERIOD,
     );
     local_cache_prune.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut peer_accept = peer_listener::AcceptPace::default();
     let shutdown_mode = loop {
         celld::asyncrt::select! {
             connection = listener.accept() => {
@@ -4946,6 +5178,21 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     connection_drain.clone(),
                     connection_grace,
                 ));
+            }
+            connection = peer_accept.accept(peer_listener_socket.as_ref()) => {
+                // Fork: the peer listener. A failed accept must not stop the
+                // node; `peer_accept` paces the next one.
+                peer_accept.settled(connection.as_ref().err());
+                if let Ok((stream, _)) = connection {
+                    connections.push(serve_http_connection(
+                        stream,
+                        HttpSurface::Peer,
+                        app.clone(),
+                        shutdown_tx.clone(),
+                        connection_drain.clone(),
+                        connection_grace,
+                    ));
+                }
             }
             Some(()) = connections.next(), if !connections.is_empty() => {}
             call = do_call_rx.recv() => {
@@ -5119,7 +5366,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let mut drain_connections: FuturesUnordered<ConnectionFuture> = FuturesUnordered::new();
     // Each acceptor waits until this loop receives its previous connection.
     // One surface therefore cannot occupy both slots and block the other.
-    let (shutdown_connection_tx, mut shutdown_connection_rx) = mpsc::channel(2);
+    let (shutdown_connection_tx, mut shutdown_connection_rx) = mpsc::channel(3);
     #[cfg(all(test, celld_internal_tests))]
     let mut shutdown_accept_failure_recovered_for_test = !shutdown_accept_failure_test_active;
     #[cfg(all(test, celld_internal_tests))]
@@ -5135,6 +5382,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             shutdown_connection_tx.clone(),
             shutdown_accept_failure_test_active,
         );
+        let _ = peer_listener_socket;
         spawn_shutdown_acceptor(
             internal_listener,
             HttpSurface::Internal,
@@ -5149,6 +5397,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             HttpSurface::Public,
             shutdown_connection_tx.clone(),
         );
+        // Fork: peers in other datacenters reach this node's cells through
+        // the peer listener for as long as the handoff runs.
+        if let Some(peer_listener_socket) = peer_listener_socket {
+            spawn_shutdown_acceptor(
+                peer_listener_socket,
+                HttpSurface::Peer,
+                shutdown_connection_tx.clone(),
+            );
+        }
         spawn_shutdown_acceptor(
             internal_listener,
             HttpSurface::Internal,

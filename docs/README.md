@@ -105,6 +105,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Operate D1, KV, and R2](#operate-d1-kv-and-r2)
 - [Start a node](#start-a-node)
 - [Add nodes](#add-nodes)
+- [Run a fleet across datacenters](#run-a-fleet-across-datacenters)
 - [Feed an autoscaler](#feed-an-autoscaler)
 - [Shut down and roll out a node](#shut-down-and-roll-out-a-node)
 - [Upgrade notes](#upgrade-notes)
@@ -405,11 +406,13 @@ Start each node with the same bucket settings and its own reachable
 `--advertise` address. The nodes find each other through leases in the
 bucket; there is no join command.
 
-Peer traffic has no TLS and cell fetch and RPC traffic is not signed, and
-the internal listener has an unauthenticated operator API. Put the
-advertised addresses on a trusted private network or an encrypted overlay
-such as WireGuard or Tailscale, and never expose the internal listener to
-the internet. See [security](security.md).
+The internal listener has an unauthenticated operator API, and peer
+traffic on it has no TLS. Put the advertised addresses on a trusted private
+network or an encrypted overlay such as WireGuard or Tailscale, and never
+expose the internal listener to the internet. Nodes that cannot share such
+a network use the TLS peer listener instead: see
+[Run a fleet across datacenters](#run-a-fleet-across-datacenters) and
+[security](security.md).
 
 The node that receives a request activates a new cell, so a load balancer
 must include a new node in its rotation. A node at its residency cap or
@@ -435,6 +438,178 @@ without a weight, so a rolling upgrade to this version completes first.
 `POST /rebalance/pause` on any node pauses balancing for the fleet, and
 `POST /rebalance/resume` on the same node resumes it.
 
+With [region labels](#regions), each node gets its share of the cells that
+its own region owns, and balancing moves no cell to another region. A node
+under memory pressure hands an activation to a peer in its own region, and
+to another region only when no peer there has room.
+
+## Run a fleet across datacenters
+
+One fleet can run in several datacenters. Every node uses the same bucket.
+The nodes talk to each other over the internet through the peer listener,
+without a VPN, and a region label tells celld which nodes are lost together.
+
+The requirements:
+
+- One bucket that every site reaches. Each write to the bucket is a
+  conditional write against one store, so a bucket that replicates between
+  regions qualifies only if it keeps the
+  [bucket contract](guarantees.md#what-the-bucket-must-provide) from every
+  site.
+- The peer port of each node open to every other node, in both directions.
+- Clocks within a few seconds of each other (NTP). A peer request that is
+  more than 30 seconds off is refused, and lease expiry is read against the
+  local clock.
+- Version 0.6.3-fc.2 or later on every node. See
+  [the upgrade notes](#upgrade-notes).
+
+### The peer listener
+
+```sh
+celld \
+  --bucket "$CELLD_BUCKET" \
+  --endpoint "$S3_ENDPOINT" \
+  --region "$AWS_REGION" \
+  --listen 0.0.0.0:8080 \
+  --internal-listen 127.0.0.1:8081 \
+  --peer-listen 0.0.0.0:8443 \
+  --peer-advertise 203.0.113.10:8443 \
+  --node-region lon
+```
+
+`--peer-listen` (`CELLD_PEER_LISTEN`) opens one more listener, for the peer
+protocol only. It speaks TLS 1.3 and serves only the routes that demand the
+fleet secret, so it is safe on a public address. The operator API is not on
+it. `--peer-advertise` (`CELLD_PEER_ADVERTISE`) is the address that other
+nodes dial: `IP:PORT` or `HOST:PORT`. It is required when the listener
+binds `0.0.0.0` or `[::]`.
+
+There is no certificate to manage. Each process creates a key at startup
+and publishes its fingerprint in its lease, and a dialer accepts only the
+node that its lease describes. See
+[security](security.md#the-peer-listener) for the checks and for what a
+stranger on the port can do.
+
+Two nodes use TLS when both have a peer listener. Every other pair uses the
+internal addresses, as before. So a fleet enables its listeners with a
+rolling restart, one node at a time, and it keeps routing while some nodes
+have a listener and some do not. A node logs `peer_transport_mixed` at
+startup for each live peer that it reaches without TLS while one of the two
+has a listener. Give every node a peer listener before you add a site: a
+node in another datacenter cannot reach an internal address.
+
+One advertised address serves every peer, so a node in the same site also
+dials it. With containers, publish one host port for each node and advertise
+the public address of the host with that port:
+
+| | node 1 of the site | node 2 of the site |
+| --- | --- | --- |
+| `CELLD_PEER_LISTEN` | `0.0.0.0:8443` | `0.0.0.0:8443` |
+| `CELLD_PEER_ADVERTISE` | `203.0.113.10:8443` | `203.0.113.10:8444` |
+| published port (`docker -p`) | `8443:8443` | `8444:8443` |
+
+A container then reaches its neighbor through the host. Docker forwards
+such a connection by default. The host firewall must accept the peer ports
+from the container network and from the other sites. If the public address
+is not an address of the host itself (a cloud NAT), the provider must route
+a connection from the host to its own public address; most do. Where that
+is not possible, advertise a host name that resolves to the public address
+outside the site and to the private address of the node inside it, and use
+the same port number on both. The name carries no trust, so any name works.
+
+If the nodes of a region share one private network, such as one container
+network on one host, `CELLD_PEER_TLS=cross-region` avoids that path. A node
+with this setting uses TLS only for the peers outside its region and
+reaches the peers with its own label at their internal addresses, as a
+fleet without peer listeners does. It needs a region label. Use it only
+when every node with that label is on that network: traffic inside the
+region is then not encrypted, and a node with the same label on another
+network is unreachable.
+
+Keep the internal listener private as before. In a container, do not
+publish its port. `--advertise` stays the internal address: nodes without a
+peer listener and the fleet members of an older version dial it.
+
+### Regions
+
+`--node-region` (`CELLD_REGION`) labels a node with the datacenter that it
+runs in: 1 to 32 lowercase letters, digits, or hyphens. Label every node or
+none. `--region` is a different option: it is the storage region of the
+bucket.
+
+The label changes three things:
+
+- **Followers.** With `CELLD_DURABILITY=fleet`, a node acknowledges a write
+  when its followers hold it on disk. If every follower is in the node's own
+  datacenter, the loss of that datacenter loses the acknowledged writes
+  that the bucket does not hold yet. `CELLD_DURABILITY_SPREAD=region`
+  therefore requires one follower outside the node's region. The node takes
+  one follower outside and one inside, and both must hold the write. When
+  no node outside the region can follow, the node acknowledges each write
+  on the bucket instead, which is correct and slower, as a single node
+  does. The default, `auto`, applies `region` while the node has a label
+  and a live node carries another label, and `any` otherwise. `any` accepts
+  every follower and prefers the node's own region.
+- **Balancing.** Idle cells move only between the nodes of one region.
+- **Hand-off.** A node that shuts down gives its cells to the nodes of its
+  own region. It uses another region only when its own has no node that can
+  take a cell. A pressure hand-off follows the same order.
+
+A request can enter at any site. The node that receives it forwards it to
+the node that owns the cell, in whichever region that is, and a new cell
+starts on the node that received its first request. So put a load balancer
+or a DNS record in front of each site, and send each user to the nearest
+one.
+
+### Latency
+
+- A request for a cell in the same site costs what it costs in a one-site
+  fleet.
+- A request that enters at one site for a cell in another adds one round
+  trip between the sites.
+- A write with the `region` spread waits for the follower in the other
+  region: one round trip between the sites and one disk sync. The bucket
+  upload still runs beside it, and the first of the two acknowledges the
+  write. The follower outside the region may answer in up to
+  `CELLD_LOG_EVICT_REMOTE_BUDGET_MS` (default 250) at the median before the
+  node replaces it; a follower in the region has 25 ms.
+- A read that changes nothing waits for nothing.
+
+### When a site is lost
+
+The nodes of the other sites keep serving their own cells. The leases of
+the lost nodes expire after `CELLD_TTL_MS` (default 10000). After that, the
+first request for a cell of the lost site makes the node that receives it
+take the cell over. That node first collects the writes that the lost node
+had acknowledged and not uploaded: it reads them from the follower outside
+the lost region. With the `region` spread such a follower exists for every
+acknowledged write, or the write is in the bucket. With `any` it can be
+missing, and then recovery waits for the lost site or records a bounded
+loss, as [the guarantees](guarantees.md#the-takeover-recovery-gate)
+describe.
+
+While the lost nodes still hold live leases, a surviving node that had a
+follower there acknowledges on the bucket. After the leases expire, `auto`
+falls back to `any` and the node uses the followers of its own region
+again. An explicit `region` keeps waiting for the bucket until a node
+outside the region returns.
+
+A site that is cut off from the bucket fences itself: its nodes stop when
+their leases expire, as any node does. A site that is cut off only from the
+other sites keeps serving its own cells. Its writes ride the bucket for as
+long as its followers in the other region do not answer, and a request for
+a cell of the other site fails until the link returns.
+
+### When the site returns
+
+Its nodes start, recover what their previous processes left on disk, and
+join. New cells start there again, and the nodes of the other regions
+recruit followers there again. The cells that another region took over
+stay where they are: celld does not move a cell back to the region that
+first held it. Such a cell moves when its owner releases it, on a pressure
+eviction or when the last node of its region shuts down. Until then a
+request that enters at the returned site is forwarded.
+
 ## Feed an autoscaler
 
 celld does not scale itself. An external system starts and stops the
@@ -450,6 +625,9 @@ dormant cells; a restarted node omits it until it has read its ownership
 records. `resident_cells` counts only cells in memory. The memory and CPU
 values are sampled every second.
 
+A node with a region label or a peer listener also writes `region`,
+`peer_addr`, and `peer_spki_sha256` at the top level of its lease.
+
 `GET /state` on the internal listener reports the live counters. Its
 `node_load` object is the lease load block.
 
@@ -464,6 +642,7 @@ values are sampled every second.
 | `parked_expired` | Requests that waited `CELLD_OPERATION_DEADLINE_MS` for an object in transition and failed. A positive value means that a transition did not complete |
 | `allocator` | Rust allocator bytes: `allocated_bytes`, `resident_bytes`, `mapped_bytes`, `retained_bytes`. V8 heaps are not included |
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
+| `mesh` | `region`: the region label. `peer_listener`: the advertised address and the key fingerprint. `durability_spread`: `setting`, `effective` (`any` or `region`), the `ensemble` with the region of each follower, `waiting_for_outside_follower`, and `fleet_proofs`, the batches acknowledged on follower disks. `tls_peers`: the nodes that publish a peer listener. `peer_tls`: counters of refused clients and certificates |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
 
 A `live_empty` count that persists for more than 30 seconds means that
@@ -509,7 +688,9 @@ the handoff.
 
 A database larger than the durability deadline can upload (80 MiB at the
 default 10 seconds) hands off without the snapshot. Busy cells move first.
-`POST /shutdown` on the internal listener starts the same handoff. When the
+`POST /shutdown` on the internal listener starts the same handoff. With
+[region labels](#regions), the node gives its cells to the peers of its own
+region first. When the
 handoff is complete, the node closes its listeners, so a peer that connects
 is refused immediately.
 
@@ -632,6 +813,15 @@ each renewal as `node_lease_attempt` with `elapsed_ms`.
   change. Until every node runs fc.1, a v0.6.3 node does not retry a call
   to an owner that is starting or stopping. See
   [the fork notes](fork.md#lifecycle).
+- **v0.6.3-fc.1 to v0.6.3-fc.2: rolling.** No bucket format or peer
+  protocol change. A node that sets none of the new options writes the
+  lease that fc.1 writes. Roll every node to fc.2 first. Then enable the
+  peer listeners and the region labels with a second rolling restart: a
+  lease with the new fields is readable by fc.1 and v0.6.3, but those
+  versions ignore the labels and never use TLS, and the `region` spread
+  holds only for the writes of an fc.2 node. A rollback to fc.1 can roll
+  after you remove `--peer-listen`, `--peer-advertise`, `--node-region`,
+  `CELLD_PEER_TLS`, and `CELLD_DURABILITY_SPREAD`.
 - **v0.6.2 to v0.6.3: rolling.** A v0.6.3 node no longer trusts the
   emSign ECC Root CA - G3 certificate or the eight compromised eMudhra
   intermediate CA certificates for outbound TLS, so upgrade each node
@@ -654,6 +844,15 @@ celld diagnose \
 
 The report shows expired leases, bad advertised addresses, unreachable
 peers, authentication failures, and protocol mismatches. Each node line
+names the transport of the probe and the region label: `transport=plain`
+for the internal address, or `transport=tls` for the peer listener with
+`fingerprint=match` when the node presented the key that its lease
+publishes. The command dials the peer listener of every node that has one,
+so run it where the advertised peer addresses are reachable. `celld d1`,
+`celld kv`, and `celld queue` reach a node the same way. With
+`CELLD_REGION` and `CELLD_PEER_TLS=cross-region` in its environment, as
+beside a node that has them, a command reaches the nodes of that region at
+their internal addresses. Each node line
 shows `restoring`, the cold activations in progress. During a rolling
 update, wait for `restoring=0` on every node before you restart the next.
 
@@ -739,6 +938,10 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_INTERNAL_ADDR` | The peer and operator listener. The same as `--internal-listen` |
 | `CELLD_ADVERTISE` | The internal address that peers can reach. The same as `--advertise` |
 | `CELLD_UNSAFE_PUBLIC_ADVERTISE` | Set to `1` to permit a literal public IP in `CELLD_ADVERTISE`. It does not resolve a DNS name or restrict the internal listener |
+| `CELLD_PEER_LISTEN` | The TLS listener for the peer protocol only. The same as `--peer-listen`. See [Run a fleet across datacenters](#run-a-fleet-across-datacenters) |
+| `CELLD_PEER_ADVERTISE` | The address that other nodes dial for the peer listener, public addresses included. The same as `--peer-advertise` |
+| `CELLD_PEER_TLS` | `all` (default): a node with a peer listener uses TLS for every peer that has one. `cross-region`: only for the peers outside its region; the peers inside it are reached at their internal addresses. It needs `CELLD_REGION` |
+| `CELLD_REGION` | The region label of the node: 1 to 32 lowercase letters, digits, or hyphens. The same as `--node-region` |
 | `CELLD_NODE` | An explicit node-session ID: 1 to 128 ASCII letters, numbers, dots, dashes, or underscores, but not `.` or `..` |
 | `CELLD_WATCH` | The local work directory for SQLite and replication |
 | `CELLD_ESBUILD` | The path of the esbuild executable |
@@ -758,6 +961,8 @@ unset variable selects its default. A Boolean variable accepts only `0` or
 | `CELLD_REBALANCE_INTERVAL_MS` | The fleet sample interval and maximum age (default: 5000; 0 disables balancing) |
 | `CELLD_MAX_RSS_MB` | The memory threshold for pressure shedding, on the greater of the allocator-adjusted RSS and the active cgroup working set (default: 80% of the available memory; 0 disables the threshold and the absolute cap) |
 | `CELLD_DURABILITY` | `fleet` (default): the node sends each write to one or two other nodes and answers when they hold it on disk or the bucket upload finishes. A single node has no peer, so every write waits for the bucket. `bucket`: always wait for the bucket |
+| `CELLD_DURABILITY_SPREAD` | Which followers can acknowledge a write in `fleet` durability. `region`: one follower must be outside the region of the node, or the write waits for the bucket; it needs `CELLD_REGION`. `any`: every follower counts. `auto` (default): `region` while the node has a label and a live node carries another one, `any` otherwise |
+| `CELLD_LOG_EVICT_REMOTE_BUDGET_MS` | The median append time above which a node replaces a follower outside its region (default: 250). A follower in the region has 25 ms |
 | `CELLD_LOG_PIPELINE` | Fleet log rounds in flight (default: 4) |
 | `CELLD_LOG_HEDGE_MS` | The wait before a second copy of a slow log append. The default is adaptive: 4 times the slowest recent append, at least 250 ms. `0` disables the copy |
 | `CELLD_LTX_TRUNCATE_PAGES` | The WAL size, in pages, at which celld truncates the WAL at the next checkpoint (default: 128, 512 KiB). A database larger than 4 MiB waits until the WAL is larger than the database. `0` disables it |

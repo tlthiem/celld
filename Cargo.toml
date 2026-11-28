@@ -113,6 +113,10 @@ crc = "3"
 crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 percent-encoding = "2"
 rand = "0.8"
+# Fork: the self-signed certificate of the peer listener (crates/celld/mesh.rs).
+# No PEM and no aws-lc: DER only, signed with the ring provider the rest of
+# the build uses.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
 rsa = { version = "0.9", features = ["sha2"] }

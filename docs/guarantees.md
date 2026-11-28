@@ -176,6 +176,14 @@ nodes, its followers (together, the ensemble), and every follower must fsync it.
 A takeover seals the prior node-log session before it restores, so a stale owner
 cannot complete another fleet proof.
 
+With `CELLD_DURABILITY_SPREAD=region`, an ensemble contains a follower outside
+the owner's region, or the owner has no ensemble. Every follower must fsync a
+write, so each fleet proof then includes a copy outside the region. This does
+not change the rule above. It restricts which nodes can be followers, so that
+the loss of one region cannot remove every copy of an acknowledged write that
+the bucket does not hold yet. A node without a label is in no region and does
+not count as a copy outside one.
+
 An unfinished SQL write cursor can return rows before SQLite commits. Outside an
 explicit transaction, the application must consume those rows before output or
 `storage.sync()`; celld rejects output while a write cursor is unfinished.
@@ -196,6 +204,15 @@ bucket is only on the owner and on that one follower.
 A node without an ensemble stays correct. It acknowledges each write on a bucket
 proof instead, at the cost of latency: an object store round trip is much slower
 than a follower fsync.
+
+With the `region` spread, a node whose only reachable peers are in its own
+region is such a node: it has peers and no ensemble. `/state` then reports
+`mesh.durability_spread.waiting_for_outside_follower`, and the node logs
+`durability_spread_waits_for_bucket`. The default spread, `auto`, requires the
+outside follower only while a node with another region label holds a live
+lease. After the last such lease expires, `auto` accepts the followers of the
+owner's own region again, and a write that only they hold is lost if that
+region is lost before the upload.
 
 ### The takeover recovery gate
 

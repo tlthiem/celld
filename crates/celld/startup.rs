@@ -254,6 +254,41 @@ pub async fn bind_internal_listener(
     })
 }
 
+/// Fork: the bound TLS peer listener and the address other nodes dial.
+#[derive(Debug)]
+pub struct BoundPeerListener {
+    pub listener: TcpListener,
+    pub listen: SocketAddr,
+    pub advertise: String,
+}
+
+/// Bind `--peer-listen`. The advertised address may be public: the listener
+/// serves only the fleet-authenticated peer routes, over TLS.
+pub async fn bind_peer_listener(
+    listen: &str,
+    advertise: Option<&str>,
+) -> anyhow::Result<BoundPeerListener> {
+    let bound = bind_listener(&Listen::Explicit(listen.to_string()), "--peer-listen").await?;
+    let advertise = match advertise {
+        Some(advertise) => crate::mesh::parse_peer_advertise(advertise)?,
+        None if bound.listen.ip().is_unspecified() => {
+            return Err(anyhow!(
+                "--peer-advertise is required when --peer-listen uses an unspecified address \
+                 ({}). Give the address other nodes dial, for example --peer-advertise \
+                 203.0.113.10:{}",
+                bound.listen,
+                bound.listen.port()
+            ));
+        }
+        None => bound.listen.to_string(),
+    };
+    Ok(BoundPeerListener {
+        listener: bound.listener,
+        listen: bound.listen,
+        advertise,
+    })
+}
+
 fn parse_socket_address(value: &str, option: &str) -> anyhow::Result<SocketAddr> {
     value
         .parse()

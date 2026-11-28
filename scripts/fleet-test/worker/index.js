@@ -1,0 +1,61 @@
+// The Worker of scripts/fleet-test.sh: a Durable Object with a SQLite table,
+// and a D1 database. Every write returns only after celld proved it durable,
+// so the test can call a 200 an acknowledged write.
+import { DurableObject } from "cloudflare:workers";
+
+export class Probe extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS item (id TEXT PRIMARY KEY)");
+  }
+
+  async fetch(request) {
+    const url = new URL(request.url);
+    const id = this.ctx.id.toString();
+    if (url.pathname.endsWith("/put")) {
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO item (id) VALUES (?)", url.searchParams.get("id"));
+      return Response.json({ ok: true, cell: id });
+    }
+    if (url.pathname.endsWith("/blob")) {
+      // One large row: its bytes travel to the followers in one append.
+      const text = await request.text();
+      this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS blob (id INTEGER PRIMARY KEY, body TEXT)");
+      this.ctx.storage.sql.exec("INSERT OR REPLACE INTO blob (id, body) VALUES (1, ?)", text);
+      return Response.json({ ok: true, bytes: text.length });
+    }
+    if (url.pathname.endsWith("/blob-size")) {
+      const row = this.ctx.storage.sql.exec("SELECT length(body) AS bytes FROM blob WHERE id = 1").toArray()[0];
+      return Response.json({ bytes: row?.bytes ?? 0 });
+    }
+    const ids = this.ctx.storage.sql.exec("SELECT id FROM item ORDER BY id").toArray().map((row) => row.id);
+    return Response.json({ cell: id, ids });
+  }
+}
+
+let schema = false;
+async function db(env) {
+  if (!schema) {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS item (id TEXT PRIMARY KEY)").run();
+    schema = true;
+  }
+  return env.DB;
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const parts = url.pathname.split("/").filter(Boolean);
+    if (parts[0] === "cell" && parts[1]) {
+      return env.PROBE.get(env.PROBE.idFromName(parts[1])).fetch(request);
+    }
+    if (parts[0] === "d1" && parts[1] === "put") {
+      await (await db(env)).prepare("INSERT OR REPLACE INTO item (id) VALUES (?)").bind(url.searchParams.get("id")).run();
+      return Response.json({ ok: true });
+    }
+    if (parts[0] === "d1") {
+      const { results } = await (await db(env)).prepare("SELECT id FROM item ORDER BY id").all();
+      return Response.json({ ids: results.map((row) => row.id) });
+    }
+    return new Response("not found", { status: 404 });
+  },
+};

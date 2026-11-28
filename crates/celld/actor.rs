@@ -1793,6 +1793,9 @@ impl AppHandle {
             state["drainPins"] =
                 serde_json::to_value(pins).unwrap_or_else(|_| serde_json::json!([]));
         }
+        // Fork: the region label, the peer transport and the durability
+        // spread.
+        state["mesh"] = crate::mesh::state_json();
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.
@@ -2210,8 +2213,13 @@ fn rank_handoff_candidates(
                 .is_none()
         })
         .collect();
+    // Fork: a peer in this node's region comes first. A drain keeps a cell
+    // in the datacenter its users reach and leaves it only when no peer
+    // there can adopt. A fleet without labels is one region.
+    let own_region = crate::mesh::region();
     peers.sort_by_key(|peer| {
         (
+            !celld_logic::region::same(own_region, peer.region.as_deref()),
             peer.resident_cells,
             peer.host_websockets,
             peer.in_use_bytes.unwrap_or(peer.rss_bytes),
@@ -2237,7 +2245,7 @@ async fn request_peer_handoff(
     let path = "/peer/handoff";
     let body = serde_json::to_vec(request)?;
     let outbound = auth.sign(
-        http.post(format!("http://{}{path}", peer.addr)),
+        http.post(crate::mesh::url(&peer.node, &peer.addr, path)),
         "POST",
         path,
         &body,
@@ -2585,6 +2593,9 @@ impl Actor {
                     idle_evict_ms: crate::env_vars::positive::<u64>("CELLD_IDLE_EVICT_S")?
                         .map(|seconds| seconds.saturating_mul(1_000)),
                     pressure: pressure_config_from_environment()?,
+                    // Fork: the pressure hand-off prefers a peer in this
+                    // node's region.
+                    region: crate::mesh::region(),
                     max_outbound_websockets: crate::env_vars::positive_or(
                         "CELLD_MAX_OUTBOUND_WEBSOCKETS",
                         DEFAULT_MAX_OUTBOUND_WEBSOCKETS,
@@ -3496,6 +3507,8 @@ impl Actor {
                                 .await
                                 .unwrap_or_default();
                         for peer in peers {
+                            let candidate = peer.node.clone();
+                            let candidate_region = peer.region.clone();
                             let mut target = AdoptedCell {
                                 node: peer.node,
                                 addr: peer.addr,
@@ -3522,6 +3535,16 @@ impl Actor {
                                             released_epoch,
                                             successor = %adopted.node,
                                             successor_epoch = adopted.epoch,
+                                            // Fork: where the cell went. The
+                                            // successor's label is known for
+                                            // the candidate this node chose.
+                                            rebalance,
+                                            node_region = crate::mesh::region_name(),
+                                            successor_region = if adopted.node == candidate {
+                                                candidate_region.as_deref().unwrap_or("none")
+                                            } else {
+                                                "unknown"
+                                            },
                                             attempts,
                                             elapsed_ms = crate::asyncrt::mono_ms()
                                                 .saturating_sub(started_mono_ms),

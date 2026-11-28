@@ -2,8 +2,8 @@
 
 //! Ownership balancing after the fleet membership changes.
 //!
-//! The densest node gives a bounded batch of idle cells to the peers below
-//! their weighted share. This module only counts. Every move still goes
+//! The densest node of a region gives a bounded batch of idle cells to the
+//! peers of that region below their weighted share. This module only counts. Every move still goes
 //! through the release CAS and the signed successor acquire, so a wrong count
 //! here costs movement, never authority.
 
@@ -73,6 +73,16 @@ impl<'a> Fleet<'a> {
         max_age_ms: u64,
         since_ms: u64,
     ) -> Option<Self> {
+        // Fork: balancing stays inside a region. A cell was activated where
+        // its users are, so evening out counts is no reason to move it to
+        // another datacenter. Every gate below still reads the whole fleet:
+        // a pause, a stale lease or an old release anywhere stops every
+        // move, as before. Only the shares are computed per region. A fleet
+        // without labels is one region.
+        let own_region = peers
+            .iter()
+            .find(|peer| peer.node == self_node && peer.expires_ms > now_ms)
+            .map(|peer| peer.region.as_deref())?;
         let mut members = Vec::new();
         for peer in peers.iter().filter(|peer| peer.expires_ms > now_ms) {
             let fresh =
@@ -80,10 +90,15 @@ impl<'a> Fleet<'a> {
             if !fresh || !peer.paced_handoff || peer.rebalance_paused {
                 return None;
             }
+            let owned = peer.owned_cells? as u128;
+            let weight = u128::from(peer.placement_weight?.max(1));
+            if !crate::region::same(own_region, peer.region.as_deref()) {
+                continue;
+            }
             members.push(Member {
                 peer,
-                owned: peer.owned_cells? as u128,
-                weight: u128::from(peer.placement_weight?.max(1)),
+                owned,
+                weight,
             });
         }
         if !members.iter().any(|member| member.peer.node == self_node) {

@@ -28,6 +28,7 @@ pub mod peer;
 pub mod pressure;
 pub mod queue;
 pub mod rebalance;
+pub mod region;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
@@ -4403,12 +4404,16 @@ impl State {
                 (peer, projected)
             })
             .min_by_key(|(peer, projected)| {
+                // Fork: a peer in this node's region comes first. A cell was
+                // activated where its users are, so pressure moves it to
+                // another datacenter only when this one has no room.
                 // The third key is the memory the peer holds, which is what
                 // the peer decides its own pressure on. A peer from before that
                 // field existed reports nothing, and its resident set size is
                 // the only number available -- which reads as more loaded than
                 // it is, and is the conservative direction for a tiebreak.
                 (
+                    !region::same(self.config.region, peer.region.as_deref()),
                     *projected,
                     peer.host_websockets,
                     peer.in_use_bytes.unwrap_or(peer.rss_bytes),

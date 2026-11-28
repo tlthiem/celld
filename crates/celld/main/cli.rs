@@ -16,6 +16,12 @@ pub(crate) struct Settings {
     pub(crate) internal_listen: celld::startup::Listen,
     pub(crate) advertise: Option<String>,
     pub(crate) unsafe_public_advertise: bool,
+    /// Fork: the region label (`--node-region`). `--region` is the storage
+    /// region and stays that.
+    pub(crate) node_region: Option<String>,
+    /// Fork: the TLS peer listener and the address other nodes dial.
+    pub(crate) peer_listen: Option<String>,
+    pub(crate) peer_advertise: Option<String>,
     /// Whether forwarded scheme and host headers can set `request.url`.
     /// This option is off unless a trusted proxy replaces both headers.
     pub(crate) trust_forwarded_headers: bool,
@@ -149,6 +155,9 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
             .unwrap_or(celld::startup::Listen::LoopbackEphemeral),
         advertise: configured_advertise,
         unsafe_public_advertise: celld::env_vars::flag("CELLD_UNSAFE_PUBLIC_ADVERTISE", false)?,
+        node_region: env("CELLD_REGION").map(|region| region.trim().to_string()),
+        peer_listen: env("CELLD_PEER_LISTEN").map(|address| address.trim().to_string()),
+        peer_advertise: env("CELLD_PEER_ADVERTISE").map(|address| address.trim().to_string()),
         trust_forwarded_headers: celld::env_vars::flag("CELLD_TRUST_FORWARDED_HEADERS", false)?,
         dev_store: if diagnose {
             None
@@ -199,6 +208,24 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
                 );
             }
             "--unsafe-public-advertise" => settings.unsafe_public_advertise = true,
+            "--node-region" => {
+                settings.node_region = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--node-region requires a value"))?,
+                );
+            }
+            "--peer-listen" => {
+                settings.peer_listen = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--peer-listen requires a value"))?,
+                );
+            }
+            "--peer-advertise" => {
+                settings.peer_advertise = Some(
+                    args.next()
+                        .ok_or_else(|| anyhow::anyhow!("--peer-advertise requires a value"))?,
+                );
+            }
             "--trust-forwarded-headers" => settings.trust_forwarded_headers = true,
             "--peer" if diagnose => {
                 let peer = args
@@ -238,6 +265,28 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         anyhow::bail!(
             "--advertise or CELLD_ADVERTISE requires an explicit --internal-listen or \
              CELLD_INTERNAL_ADDR; the default internal listener uses a random loopback port"
+        );
+    }
+    if let Some(region) = &settings.node_region {
+        celld::mesh::validate_region(region)?;
+    }
+    if settings.peer_advertise.is_some() && settings.peer_listen.is_none() {
+        anyhow::bail!(
+            "--peer-advertise or CELLD_PEER_ADVERTISE requires --peer-listen or CELLD_PEER_LISTEN"
+        );
+    }
+    if let Some(advertise) = &settings.peer_advertise {
+        celld::mesh::parse_peer_advertise(advertise)?;
+    }
+    if settings.peer_listen.is_some() && !diagnose {
+        anyhow::ensure!(
+            settings.bucket.is_some() || settings.control_plane,
+            "--peer-listen needs a fleet bucket: the bucket holds the fleet secret and the \
+             leases that peers verify this node against"
+        );
+        anyhow::ensure!(
+            settings.dev_store.is_none(),
+            "the development node has no peer listener"
         );
     }
     if settings.dev_store.is_some() {
@@ -300,6 +349,16 @@ OPTIONS:
                          (default: 127.0.0.1:0)
   --advertise ADDR:PORT  Address peers can reach: IP:PORT or HOST:PORT
                          (requires --internal-listen or CELLD_INTERNAL_ADDR)
+  --peer-listen IP:PORT  TLS 1.3 listener for the fleet-authenticated peer
+                         routes only; safe on a public address. Nodes that
+                         both have one talk to each other over it
+  --peer-advertise ADDR:PORT
+                         Address other nodes dial to reach --peer-listen:
+                         IP:PORT or HOST:PORT, public addresses included
+                         (required when --peer-listen binds 0.0.0.0 or [::])
+  --node-region LABEL    Region label of this node: lowercase letters, digits
+                         and hyphens. Used for placement and for where the
+                         followers of a write live
   --peer NODE_ID         Diagnose one node with a signed direct probe; repeatable
   --json                 Print one JSON object per diagnostic check
   --read-only            Skip the bucket write probe. celld diagnose otherwise
@@ -328,6 +387,10 @@ ENVIRONMENT:
   CELLD_ADDR                      Public Worker listener; same as --listen
   CELLD_INTERNAL_ADDR             Peer and operator listener; same as --internal-listen
   CELLD_ADVERTISE                 Peer-reachable address; same as --advertise
+  CELLD_PEER_LISTEN               TLS peer listener; same as --peer-listen
+  CELLD_PEER_ADVERTISE            Address other nodes dial for the TLS peer
+                                  listener; same as --peer-advertise
+  CELLD_REGION                    Region label; same as --node-region
   CELLD_UNSAFE_PUBLIC_ADVERTISE   `1` permits a literal public IP in
                                   CELLD_ADVERTISE; it does not resolve hostnames
                                   or restrict CELLD_INTERNAL_ADDR
@@ -384,6 +447,16 @@ TUNING:
                                   2+ nodes, else every ack waits for the
                                   bucket and writes are much slower
                                   (default: `fleet`; `bucket` always waits)
+  CELLD_PEER_TLS                  `all` (default) reaches every peer that has a
+                                  peer listener over TLS; `cross-region` only
+                                  the peers outside this node's region, and
+                                  the peers inside it at their internal address
+  CELLD_DURABILITY_SPREAD         `region` acks a fleet write only when a
+                                  follower outside this node's region holds
+                                  it, or the bucket does; `any` accepts any
+                                  follower; `auto` (default) is `region` while
+                                  this node has a region label and a live peer
+                                  carries another one
   CELLD_LOG_PIPELINE              Fleet log rounds in flight (default: 4)
   CELLD_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
   CELLD_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)

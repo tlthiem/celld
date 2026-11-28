@@ -375,7 +375,7 @@ fn park(key: &str, sender: TunnelSender) {
 async fn establish(peer: &Peer<'_>, kind: &'static str) -> anyhow::Result<TunnelSender> {
     let request = peer
         .http
-        .get(format!("http://{}/peer/tunnel", peer.addr))
+        .get(celld::mesh::url(peer.node, peer.addr, "/peer/tunnel"))
         .header(reqwest::header::UPGRADE, TUNNEL_PROTOCOL)
         .header(reqwest::header::CONNECTION, "upgrade")
         .header(VERSION_HEADER, TUNNEL_VERSION)
@@ -453,7 +453,10 @@ async fn send_inner(
     build: impl Fn(TunnelBody) -> anyhow::Result<Request<TunnelBody>>,
     body: celld::js::RequestBody,
 ) -> anyhow::Result<Response<PooledResponseBody>> {
-    let key = format!("{}#{kind}", peer.addr);
+    // Fork: keyed by the dialed origin, not the lease address. Nodes that
+    // are reachable only through their peer listeners can publish one and
+    // the same internal address, and a tunnel must never serve two nodes.
+    let key = format!("{}#{kind}", celld::mesh::origin(peer.node, peer.addr));
     let replay = match &body {
         celld::js::RequestBody::Bytes(bytes) => Some(bytes.clone()),
         celld::js::RequestBody::Stream(_) => None,

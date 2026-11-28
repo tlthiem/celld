@@ -174,6 +174,10 @@ pub struct Config {
     /// Without it a node has only a cell count to reason about, so it meets
     /// memory exhaustion by running into it rather than shedding.
     pub pressure: pressure::PressureConfig,
+    /// Fork: this node's region label. A pressure hand-off prefers a peer
+    /// that carries the same one. Static so the configuration stays `Copy`;
+    /// a process has one label for its whole life.
+    pub region: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -250,6 +254,9 @@ pub struct CapacityPeer {
     /// emptiest node in the fleet, and every cell sent to it fails its
     /// adoption or leaves with the drain.
     pub draining: bool,
+    /// Fork: the peer's region label. `None` from a node without one,
+    /// including every upstream release.
+    pub region: Option<String>,
 }
 
 impl CapacityPeer {

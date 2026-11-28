@@ -59,6 +59,20 @@ pub(crate) struct NodeLeaseWire {
     pub(crate) log: Option<NodeLogWire>,
     #[serde(default)]
     pub(crate) load: NodeLoadWire,
+    /// Fork fields (crate::mesh). Absent from a node that does not set them,
+    /// so such a node writes the record upstream v0.6.3 writes. Upstream
+    /// and 0.6.3-fc.1 readers ignore unknown lease fields.
+    ///
+    /// The node's region label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) region: Option<String>,
+    /// `HOST:PORT` of the TLS peer listener.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) peer_addr: Option<String>,
+    /// Lowercase hex SHA-256 of the SubjectPublicKeyInfo in the peer
+    /// listener's certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) peer_spki_sha256: Option<String>,
 }
 
 // A separate, versioned key keeps advisory samples out of the node-lease
@@ -144,6 +158,7 @@ enum CapacitySampleWire {
 impl NodeLeaseWire {
     fn into_capacity_peer(self) -> CapacityPeer {
         CapacityPeer {
+            region: self.region,
             node: self.node,
             addr: self.addr,
             expires_ms: self.expires_ms,
@@ -189,6 +204,12 @@ struct NodeLeaseWireRaw {
     log: Option<NodeLogWire>,
     #[serde(default)]
     load: NodeLoadWire,
+    #[serde(default)]
+    region: Option<String>,
+    #[serde(default)]
+    peer_addr: Option<String>,
+    #[serde(default)]
+    peer_spki_sha256: Option<String>,
 }
 
 impl From<NodeLeaseWireRaw> for NodeLeaseWire {
@@ -198,6 +219,17 @@ impl From<NodeLeaseWireRaw> for NodeLeaseWire {
         } else {
             raw.generation
         };
+        // Every decoded lease tells the dialer what it says about the node's
+        // TLS route, so no reader can use an address without it.
+        crate::mesh::observe_lease(
+            &raw.node,
+            raw.expires_ms,
+            raw.region
+                .as_deref()
+                .filter(|region| celld_logic::region::valid_label(region)),
+            raw.peer_addr.as_deref(),
+            raw.peer_spki_sha256.as_deref(),
+        );
         Self {
             node: raw.node,
             expires_ms: raw.expires_ms,
@@ -208,6 +240,12 @@ impl From<NodeLeaseWireRaw> for NodeLeaseWire {
             generation,
             log: raw.log,
             load: raw.load,
+            // A label this release would refuse to publish is no label.
+            region: raw
+                .region
+                .filter(|region| celld_logic::region::valid_label(region)),
+            peer_addr: raw.peer_addr,
+            peer_spki_sha256: raw.peer_spki_sha256,
         }
     }
 }
@@ -1006,6 +1044,9 @@ impl BucketOwnership {
             // UNCHANGED: the full object lives in own_log, written only by
             // the log tier's own core-mediated updates.
             log,
+            region: crate::mesh::region().map(str::to_string),
+            peer_addr: crate::mesh::published().map(|(addr, _)| addr.to_string()),
+            peer_spki_sha256: crate::mesh::published().map(|(_, pin)| pin.to_string()),
         })
         .map_err(|error| LeaseCasError::NotCommitted(error.into()))?;
         let etag = match &guard {
