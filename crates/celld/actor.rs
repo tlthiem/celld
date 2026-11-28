@@ -69,6 +69,13 @@ pub enum TimerSlot {
     /// Keyed like `QueuedActivation`: one pending retry per cell, and a
     /// newer episode's arming supersedes a stale one.
     OwnerLogRecoveryRetry(String, u64),
+    /// Keyed like `QueuedActivation`: a later swap of the same cell arms its
+    /// own window and must not disarm an earlier one that still watches.
+    SwapQuiesce(String, u64),
+    /// Keyed like `QueuedActivation`, one watch per park episode of a cell.
+    ParkedRequests(String, u64),
+    /// One drain per process, so one slot.
+    DrainGrace,
 }
 
 impl TimerSlot {
@@ -84,6 +91,13 @@ impl TimerSlot {
             Timer::OwnerLogRecoveryRetry { cell, generation } => {
                 Self::OwnerLogRecoveryRetry(cell.clone(), *generation)
             }
+            Timer::SwapQuiesce { cell, generation } => {
+                Self::SwapQuiesce(cell.clone(), *generation)
+            }
+            Timer::ParkedRequests { cell, generation } => {
+                Self::ParkedRequests(cell.clone(), *generation)
+            }
+            Timer::DrainGrace { .. } => Self::DrainGrace,
         }
     }
 }
@@ -1327,6 +1341,10 @@ pub struct AppHandle {
     /// This includes the complete top-level Worker call, so a cell write it
     /// goes on to make cannot outlive the pre-handoff durability boundary.
     pub public_in_flight: Arc<AtomicUsize>,
+    /// Set when the shutdown handoff's request grace ends. A public request
+    /// that still runs is then answered 503 with the connection closed, so
+    /// one slow request cannot hold the stop.
+    pub drain_cut: Arc<tokio::sync::watch::Sender<bool>>,
     /// Shell-side phases joined to the decision core's exact eviction pins.
     pub drain_pins: DrainPinRegistry,
     /// The log tier's follower store: this node holds peers' log fragments
@@ -2556,6 +2574,8 @@ impl Actor {
                     require_node_lease: true,
                     peer_protocol: crate::peer_auth::PROTOCOL_VERSION,
                     operation_deadline_ms: Some(operation_deadline_ms),
+                    swap_quiesce_ms: crate::env_vars::deploy_quiesce_ms()?,
+                    drain_grace_ms: crate::env_vars::shutdown_request_grace_ms()?,
                     owner_log_recovery_backoff_ms: crate::env_vars::positive_or(
                         "CELLD_RECOVERY_RETRY_MS",
                         DEFAULT_OWNER_LOG_RECOVERY_BACKOFF_MS,
@@ -4275,7 +4295,7 @@ impl Actor {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
+            "{{\"ownership\":{:?},\"owned_cells\":{},\"occupied\":{},\"quiescing\":{},\"evicting\":{},\"releasing\":{},\"adopting\":{},\"restoring\":{},\"activating\":{},\"activation_waiting\":{},\"capacity_waiting\":{},\"phases\":{{{}}},\"handed_off\":{},\"handoff_failed\":{},\"rebalanced\":{},\"rebalance_failed\":{},\"remote_route_refreshes\":{},\"swap_stand_downs\":{},\"parked_expired\":{},\"shedding\":{},\"rss_bytes\":{},\"in_use_bytes\":{},\"allocator\":{},\"libc_malloc\":{},\"cgroup_working_set_bytes\":{},\"cgroup_current_bytes\":{},\"node_load\":{},\"residents\":[{}],\"published\":[{}],\"publishes\":{},\"stops\":{}}}",
             self.ownership.name(),
             self.state.owned_cells(),
             self.state.occupied(),
@@ -4293,6 +4313,8 @@ impl Actor {
             activity.rebalanced,
             activity.rebalance_failed,
             activity.remote_route_refreshes,
+            activity.swap_stand_downs,
+            activity.parked_expired,
             self.state
                 .shed_reason()
                 .map_or_else(|| "null".to_string(), |reason| format!("{reason:?}")),

@@ -2846,6 +2846,34 @@ async fn internal_log(request: Request<Incoming>, app: AppHandle, path: String) 
     }
 }
 
+/// The header that tells a load balancer how a draining node answered.
+/// `refused`: the request never started, so any method is safe to send to
+/// another node. `cut`: the request ran into the handoff's request grace, so
+/// only an idempotent request is safe to send again.
+const DRAIN_HEADER: &str = "x-celld-drain";
+
+/// A 503 that sends the client to another node: retry soon, on a new
+/// connection, because this node is leaving.
+fn drain_response(outcome: &'static str) -> HttpReply {
+    let mut reply = response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{\"ok\":false,\"draining\":true}",
+    );
+    reply.headers_mut().insert(
+        hyper::header::RETRY_AFTER,
+        hyper::header::HeaderValue::from_static("1"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::CONNECTION,
+        hyper::header::HeaderValue::from_static("close"),
+    );
+    reply.headers_mut().insert(
+        hyper::header::HeaderName::from_static(DRAIN_HEADER),
+        hyper::header::HeaderValue::from_static(outcome),
+    );
+    reply
+}
+
 async fn handle_public(
     request: Request<Incoming>,
     app: AppHandle,
@@ -2857,19 +2885,7 @@ async fn handle_public(
         None
     } else {
         let Some(admission) = app.admit_public() else {
-            let mut refused = response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "{\"ok\":false,\"draining\":true}",
-            );
-            refused.headers_mut().insert(
-                hyper::header::RETRY_AFTER,
-                hyper::header::HeaderValue::from_static("1"),
-            );
-            refused.headers_mut().insert(
-                hyper::header::CONNECTION,
-                hyper::header::HeaderValue::from_static("close"),
-            );
-            return Ok(refused);
+            return Ok(drain_response("refused"));
         };
         Some(admission)
     };
@@ -2886,7 +2902,22 @@ async fn handle_public(
             response(StatusCode::OK, "{\"ok\":true}")
         }
         "/.well-known/celld/health" => response(StatusCode::SERVICE_UNAVAILABLE, "{\"ok\":false}"),
-        _ if app.runtime.is_some() => handle_ingress(request, app, connection).await,
+        _ if app.runtime.is_some() => {
+            // The handoff's request grace bounds an admitted request. Past
+            // it the handler is dropped, as a client disconnect drops it,
+            // and the client is sent to another node. Without the bound one
+            // slow request held the handoff of every cell on the node.
+            let mut cut = app.drain_cut.subscribe();
+            let abandoned = connection.clone();
+            celld::asyncrt::select_biased! {
+                "a finished response wins a tie with the shutdown request grace";
+                reply = handle_ingress(request, app, connection) => reply,
+                _ = cut.wait_for(|cut| *cut) => {
+                    abandoned.abort_all();
+                    drain_response("cut")
+                }
+            }
+        }
         _ => response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}"),
     };
     if draining {
@@ -4249,6 +4280,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
         draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         fleet_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         public_in_flight: Arc::new(AtomicUsize::new(0)),
+        drain_cut: Arc::new(watch::channel(false).0),
         drain_pins,
         trust_forwarded_headers: settings.trust_forwarded_headers,
         max_outbound_websockets: celld::env_vars::positive_or(
@@ -4958,15 +4990,15 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let handoff_deadline =
         process_deadline - std::time::Duration::from_millis(token_release_reserve_ms);
-    // Stop public admission immediately. Before a handoff changes any cell
-    // lifecycle, finish the public requests which crossed the old admission
-    // gate. A DO call reaches its output gate only after it writes, so
-    // beginning the final durability cut first would let that call cross the
-    // cut without a core activity pin. Peer connections stay open:
-    // cells outside the current batch must remain reachable during handoff.
+    // Stop public admission immediately. The requests which crossed the old
+    // admission gate keep running: the handoff gives them the request grace
+    // and does not wait for them before it moves the cells that are idle.
+    // Peer connections stay open: cells outside the current batch must
+    // remain reachable during handoff.
     app.draining
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let stall_window = std::time::Duration::from_millis(drain_ms);
+    let request_grace_ms = celld::env_vars::shutdown_request_grace_ms()?;
     // New drain-time connections need a fresh watch version. A receiver cloned
     // from `connection_drain` after its signal would close immediately, before
     // it could serve a health response or authenticated peer request.
@@ -5079,25 +5111,22 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     Some(celld::drain_token::Outcome::Disabled);
             }
         }
-        let pre_drain_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+        // The handoff waits only for its turn. A request that already runs
+        // does not hold it: the core hands every idle cell off at once, lets
+        // running work finish inside the request grace, and parks new calls
+        // for the successor. A cell's final durability proof starts only
+        // when no request and no output gate pins the cell, so a call that
+        // writes after the handoff began either holds its own cell here or
+        // runs on the successor.
         let mut pre_drain_tick = tokio::time::interval(std::time::Duration::from_millis(5));
-        let mut admitted = None;
-        let admitted_drained = loop {
-            if admitted.is_none() && app.public_in_flight() == 0 {
-                admitted = Some(true);
-            }
-            if let Some(admitted_drained) = admitted {
-                let token_ready = drain_token.lock().expect("drain token slot").is_some();
-                #[cfg(all(test, celld_internal_tests))]
-                let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
-                if token_ready {
-                    break admitted_drained;
-                }
+        let handoff_ready = loop {
+            let token_ready = drain_token.lock().expect("drain token slot").is_some();
+            #[cfg(all(test, celld_internal_tests))]
+            let token_ready = token_ready && shutdown_accept_failure_recovered_for_test;
+            if token_ready {
+                break true;
             }
             celld::asyncrt::select! {
-                _ = tokio::time::sleep_until(pre_drain_deadline), if admitted.is_none() => {
-                    admitted = Some(false);
-                }
                 _ = tokio::time::sleep_until(handoff_deadline) => break false,
                 _ = pre_drain_tick.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
@@ -5183,23 +5212,18 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             Some(celld::drain_token::Outcome::Acquired(hold)) => Some(hold),
             _ => None,
         };
-        if !admitted_drained {
-            tracing::warn!(
-                event = "shutdown_pre_drain_forced",
+        if handoff_ready {
+            tracing::info!(
+                event = "shutdown_handoff_started",
                 public_in_flight = app.public_in_flight(),
                 do_calls = do_calls.len(),
                 gate_calls = gate_calls.len(),
-                service_calls = service_calls.len(),
-                queue_calls = queue_calls.len(),
-                asset_calls = asset_calls.len(),
-                grace_ms = stall_window.as_millis(),
-                "shutdown reached its admitted-request deadline before cell handoff"
+                request_grace_ms,
+                "cell handoff started; running requests have the request grace to finish"
             );
-        }
-        if admitted_drained {
             let _ = app.tx.send(Message::ReleaseAll);
         }
-        admitted_drained
+        handoff_ready
     } else {
         let _ = connection_drain_tx.send(true);
         let _ = app.tx.send(Message::BeginPreserve);
@@ -5209,6 +5233,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // deadline. A deadline-cut cell keeps its durable owner record and follows
     // the same lease-expiry recovery path as an abrupt process loss.
     let mut stall_deadline = (tokio::time::Instant::now() + stall_window).min(handoff_deadline);
+    // The public cut comes a moment before the core cancels the work on a
+    // quiescing cell, so a public request is answered 503 and sent to
+    // another node instead of failing inside its handler.
+    let request_cut_deadline = tokio::time::Instant::now()
+        + std::time::Duration::from_millis(
+            request_grace_ms.saturating_sub((request_grace_ms / 4).min(200)),
+        );
+    let mut request_cut_sent = shutdown_mode != ShutdownMode::Handoff;
     let mut handed_off = 0;
     let mut process_deadline_fired = false;
     let mut handoff = tokio::time::interval(std::time::Duration::from_millis(50));
@@ -5273,7 +5305,10 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 ShutdownMode::Preserve => status.activating == 0 && status.evicting == 0,
             });
             let completely_drained = match shutdown_mode {
-                ShutdownMode::Handoff => core_drained,
+                // A request that outlives its cell's handoff finishes on the
+                // successor through this node, so the process waits for it,
+                // for at most the request grace.
+                ShutdownMode::Handoff => core_drained && app.public_in_flight() == 0,
                 ShutdownMode::Preserve => shell_drained && core_drained,
             };
             if completely_drained {
@@ -5299,6 +5334,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     process_deadline_fired = tokio::time::Instant::now() >= handoff_deadline;
                     break false;
                 },
+                _ = tokio::time::sleep_until(request_cut_deadline), if !request_cut_sent => {
+                    request_cut_sent = true;
+                    let public_in_flight = app.public_in_flight();
+                    if public_in_flight > 0 {
+                        tracing::warn!(
+                            event = "shutdown_request_grace_expired",
+                            public_in_flight,
+                            request_grace_ms,
+                            "requests still running at the request grace are answered 503"
+                        );
+                    }
+                    app.drain_cut.send_replace(true);
+                }
                 _ = handoff.tick() => {}
                 connection = shutdown_connection_rx.recv() => {
                     let Some(connection) = connection else {
@@ -5396,6 +5444,14 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     };
     let _ = connection_drain_tx.send(true);
     let _ = drain_connection_tx.send(true);
+    // Nothing below serves a new connection. Closing the channel ends both
+    // acceptors, which closes the listeners, so a peer that dials this node
+    // during the final flush is refused at once. Left open, the listeners
+    // accepted those connections into a queue nobody read: a leader that
+    // used this node as its log follower then waited out its own backstop
+    // on every write, more than a second each, until the process exited.
+    shutdown_connection_rx.close();
+    while shutdown_connection_rx.try_recv().is_ok() {}
     // Release the token whether or not the drain completed: the process is
     // about to exit either way, and the next donor must not wait out the TTL.
     // The connection flush below needs nothing from the token, so releasing
@@ -5424,7 +5480,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             event = "shutdown_handoff_not_started",
             drain_ms,
             admitted_public = app.public_in_flight(),
-            "the shutdown pre-drain did not finish"
+            "the drain token wait outlived the handoff deadline"
         );
     } else if !drained && shutdown_mode == ShutdownMode::Handoff {
         let drain_state = before_process_deadline(
