@@ -40,6 +40,8 @@ flate2.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
 glob.workspace = true
+# Not imported: this line applies the workspace floor to the resolver.
+h2.workspace = true
 hkdf.workspace = true
 lol_html.workspace = true
 hmac.workspace = true
