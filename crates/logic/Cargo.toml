@@ -2,7 +2,7 @@
 name = "celld-logic"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.94.1"
+rust-version = "1.95"
 license = "Apache-2.0"
 
 # Pure decision core: no async, I/O, clocks, randomness, locks, or dependencies.

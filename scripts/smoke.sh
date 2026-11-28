@@ -1,0 +1,229 @@
+#!/usr/bin/env bash
+# End-to-end smoke test: run example projects on `celld dev` and check their
+# responses. The public source has no unit tests (see docs/fork.md), so this
+# is the check that the built binary serves Workers, Durable Objects, KV, D1,
+# R2 and WebSockets, that a cell keeps its state across a restart, and that
+# `celld dev` rebuilds after an edit.
+#
+#   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
+#
+# The first path defaults to target/lab/celld. With a second path, the test
+# also checks an upgrade and a rollback: the previous binary writes state,
+# this binary reads and extends it, and the previous binary reads it again.
+#
+# Needs curl and esbuild (on PATH, or CELLD_ESBUILD). The WebSocket check
+# needs Node.js 22 or later and is skipped without it. The self-test makes
+# one outbound HTTPS request; CELLD_SMOKE_OFFLINE=1 skips it.
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+celld=${1:-"$root/target/lab/celld"}
+celld=$(cd "$(dirname "$celld")" && pwd)/$(basename "$celld")
+previous=${2:-}
+if [ -n "$previous" ]; then
+  previous=$(cd "$(dirname "$previous")" && pwd)/$(basename "$previous")
+fi
+current=$celld
+port=${CELLD_SMOKE_PORT:-19876}
+base="http://127.0.0.1:$port"
+work=$(mktemp -d)
+pid=""
+watch="--no-watch"
+
+stop() {
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    for _ in $(seq 1 100); do
+      kill -0 "$pid" 2>/dev/null || break
+      sleep 0.1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  pid=""
+}
+
+cleanup() {
+  stop
+  rm -rf "$work"
+}
+trap cleanup EXIT
+
+fail() {
+  echo "FAIL $example: $*" >&2
+  echo "--- celld output ---" >&2
+  cat "$work/$example.log" >&2 || true
+  exit 1
+}
+
+# start EXAMPLE: run `celld dev` on a copy of the example, wait until ready.
+start() {
+  example=$1
+  if [ ! -d "$work/$example" ]; then
+    if [ -d "$root/scripts/smoke/$example" ]; then
+      cp -R "$root/scripts/smoke/$example" "$work/$example"
+    else
+      cp -R "$root/examples/$example" "$work/$example"
+    fi
+  fi
+  # shellcheck disable=SC2086
+  "$celld" dev "$work/$example" --port "$port" $watch --logs \
+    >>"$work/$example.log" 2>&1 &
+  pid=$!
+  for _ in $(seq 1 240); do
+    if grep -q "ready  $base" "$work/$example.log" 2>/dev/null &&
+      curl -s -o /dev/null "$base/"; then
+      return 0
+    fi
+    kill -0 "$pid" 2>/dev/null || fail "celld dev exited before it was ready"
+    sleep 0.25
+  done
+  fail "celld dev was not ready after 60 s"
+}
+
+# expect WHAT WANT GOT
+expect() {
+  [ "$2" = "$3" ] || fail "$1: want '$2', got '$3'"
+}
+
+"$celld" --version
+
+# With the watcher on, an edit to the source reaches the running node.
+watch=""
+start hello
+expect "body" "Hello from cells! url=$base/x" "$(curl -fsS "$base/x")"
+sed 's/Hello from cells!/Hello after edit!/' "$work/hello/index.js" >"$work/hello.js"
+cp "$work/hello.js" "$work/hello/index.js"
+got=""
+for _ in $(seq 1 240); do
+  got=$(curl -s "$base/x" || true)
+  [ "$got" = "Hello after edit! url=$base/x" ] && break
+  sleep 0.25
+done
+expect "body after edit" "Hello after edit! url=$base/x" "$got"
+stop
+watch="--no-watch"
+echo "ok hello"
+
+start webapi
+expect "body" \
+  '{"pathname":"/p","search":"?foo=bar","query_foo":"bar","encoded_len":5,"b64":"aGVsbG8=","back":"hello","header":"1, 2","protocol":"http:","host":"127.0.0.1:'"$port"'"}' \
+  "$(curl -fsS "$base/p?foo=bar")"
+stop
+echo "ok webapi"
+
+# A Durable Object keeps its SQLite state across a node restart: the second
+# process restores the cell from the local object store.
+start counter
+expect "first" "{\"n\":1,\"url\":\"$base/?name=a\"}" "$(curl -fsS "$base/?name=a")"
+expect "second" "{\"n\":2,\"url\":\"$base/?name=a\"}" "$(curl -fsS "$base/?name=a")"
+expect "other cell" "{\"n\":1,\"url\":\"$base/?name=b\"}" "$(curl -fsS "$base/?name=b")"
+stop
+start counter
+expect "after restart" "{\"n\":3,\"url\":\"$base/?name=a\"}" "$(curl -fsS "$base/?name=a")"
+stop
+echo "ok counter"
+
+start kv
+expect "missing" "404" "$(curl -s -o /dev/null -w '%{http_code}' "$base/k")"
+expect "put" "204" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT --data-binary 'value one' "$base/k")"
+expect "get" "value one" "$(curl -fsS "$base/k")"
+expect "delete" "204" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$base/k")"
+expect "deleted" "404" "$(curl -s -o /dev/null -w '%{http_code}' "$base/k")"
+stop
+echo "ok kv"
+
+start d1
+expect "empty" '{"count":0}' "$(curl -fsS "$base/count")"
+expect "insert" '{"id":1,"changes":1}' \
+  "$(curl -fsS -X POST -H 'content-type: application/json' \
+    --data '{"name":"a","message":"hi"}' "$base/")"
+expect "count" '{"count":1}' "$(curl -fsS "$base/count")"
+stop
+echo "ok d1"
+
+start r2
+expect "put" "204" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
+  -H 'content-type: text/plain' --data-binary 'object body' "$base/dir/o.txt")"
+expect "get" "object body" "$(curl -fsS "$base/dir/o.txt")"
+expect "content type" "text/plain" \
+  "$(curl -fsS -o /dev/null -w '%{content_type}' "$base/dir/o.txt")"
+expect "delete" "204" "$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "$base/dir/o.txt")"
+expect "deleted" "404" "$(curl -s -o /dev/null -w '%{http_code}' "$base/dir/o.txt")"
+stop
+echo "ok r2"
+
+if command -v node >/dev/null &&
+  node -e 'process.exit(typeof WebSocket === "function" ? 0 : 1)' 2>/dev/null; then
+  start wsecho
+  got=$(node -e '
+    const ws = new WebSocket(process.argv[1]);
+    const out = [];
+    const timer = setTimeout(() => { console.log("timeout"); process.exit(1); }, 15000);
+    ws.onopen = () => ws.send("one");
+    ws.onerror = () => { console.log("error"); process.exit(1); };
+    ws.onmessage = (event) => {
+      out.push(event.data);
+      if (out.length === 1) return ws.send("two");
+      clearTimeout(timer);
+      console.log(out.join(" "));
+      ws.close();
+    };
+  ' "ws://127.0.0.1:$port/")
+  expect "echo" '{"echo":"one","count":1} {"echo":"two","count":2}' "$got"
+  stop
+  echo "ok wsecho"
+else
+  echo "skip wsecho: needs Node.js 22 or later"
+fi
+
+# State from the previous release must survive an upgrade and a rollback.
+# Each step is a new process, so each one restores the cells from the local
+# object store that the other version wrote.
+if [ -n "$previous" ]; then
+  rm -rf "$work/counter" "$work/d1"
+  celld=$previous
+  start counter
+  expect "previous writes" "{\"n\":2,\"url\":\"$base/?name=u\"}" \
+    "$(curl -fsS "$base/?name=u" >/dev/null && curl -fsS "$base/?name=u")"
+  stop
+  celld=$current
+  start counter
+  expect "upgrade reads" "{\"n\":3,\"url\":\"$base/?name=u\"}" "$(curl -fsS "$base/?name=u")"
+  stop
+  celld=$previous
+  start counter
+  expect "rollback reads" "{\"n\":4,\"url\":\"$base/?name=u\"}" "$(curl -fsS "$base/?name=u")"
+  stop
+
+  post() {
+    curl -fsS -o /dev/null -X POST -H 'content-type: application/json' \
+      --data '{"name":"a","message":"hi"}' "$base/"
+  }
+  celld=$previous
+  start d1
+  post
+  stop
+  celld=$current
+  start d1
+  expect "upgrade reads d1" '{"count":1}' "$(curl -fsS "$base/count")"
+  post
+  stop
+  celld=$previous
+  start d1
+  expect "rollback reads d1" '{"count":2}' "$(curl -fsS "$base/count")"
+  stop
+  celld=$current
+  echo "ok upgrade and rollback against $("$previous" --version 2>/dev/null | tail -1)"
+fi
+
+# Web Crypto, compression, HTMLRewriter, URLPattern, and the outbound HTTP
+# client, against fixed vectors. CELLD_SMOKE_OFFLINE=1 skips outbound TLS.
+start selftest
+tls=1
+[ "${CELLD_SMOKE_OFFLINE:-0}" = "1" ] && tls=0
+expect "self-test" '{"ok":true}' "$(curl -sS "$base/run?tls=$tls")"
+stop
+echo "ok selftest"
+
+echo "smoke test passed"

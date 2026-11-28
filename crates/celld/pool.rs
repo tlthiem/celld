@@ -49,7 +49,7 @@ static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_heap_id() -> HeapId {
     let value = NEXT_HEAP_ID
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
             value.checked_add(1)
         })
         .expect("V8 heap identity space exhausted");

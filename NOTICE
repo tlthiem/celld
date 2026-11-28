@@ -26,3 +26,11 @@ The exact versions are recorded in Cargo.lock.
 All other dependencies are under permissive licenses (Apache-2.0, MIT,
 BSD-3-Clause, ISC, Unicode-3.0, Zlib, BSL-1.0, CC0-1.0,
 CDLA-Permissive-2.0); Cargo.lock lists them.
+
+Fork notice
+-----------
+
+This distribution is a modified version of celld, maintained at
+https://github.com/tlthiem/celld and released as 0.6.3-fc.N. It is not
+affiliated with or endorsed by Deno Land Inc. The modifications are under
+the Apache License 2.0; docs/fork.md and the git history list them.

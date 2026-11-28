@@ -62,7 +62,7 @@ lease renewal that races a takeover, an alarm against a partially restored
 cell. These windows are too narrow and too rare to wait for.
 
 The coordination protocol is therefore a
-[pure decision core](https://github.com/denoland/celld/tree/main/crates/logic)
+[pure decision core](../crates/logic)
 with no I/O. The clock, the randomness, and the object store are interfaces
 that a simulator drives. The simulated store injects latency, compare-and-swap
 races, and lost responses. The clocks drift, and a node can crash at each

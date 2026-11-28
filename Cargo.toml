@@ -39,8 +39,8 @@ cbc = { version = "0.1", features = ["alloc"] }
 ctr = "0.9"
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.7", features = ["multipart"] }
-base64 = "0.22"
+axum = { version = "0.8", features = ["multipart"] }
+base64 = "0.23"
 bytes = "1"
 celld-logic = { path = "crates/logic" }
 celld-ltx = { path = "crates/ltx" }
@@ -56,12 +56,11 @@ encoding_rs = "0.8"
 # without upstream calling that a break, and a caret range would take it. Deno
 # Land maintains fastwebsockets, so celld carries that risk knowingly; the
 # version is exact to keep the upgrade a decision rather than a surprise.
-fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "with_axum", "unstable-split"] }
+fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "unstable-split"] }
 flate2 = "1"
 futures-util = "0.3"
-getrandom = "0.3"
+getrandom = "0.4"
 glob = "0.3"
-hex = "0.4"
 # The two node:crypto KDFs. Both crates already reach this build without a
 # line here -- `pbkdf2` through `pkcs5`, `hkdf` through `elliptic-curve` --
 # so declaring them costs no compile time and adds no supply-chain surface.
@@ -78,10 +77,10 @@ httpdate = "1"
 lol_html = "3.0"
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
-lz4_flex = { version = "0.11", features = ["frame"] }
+lz4_flex = { version = "0.14", features = ["frame"] }
 md-5 = "0.10"
-nix = { version = "0.31", features = ["feature", "fs"] }
-notify = "8"
+nix = { version = "0.32", features = ["feature", "fs"] }
+notify = "9"
 nu-ansi-term = "0.50"
 object_store = { version = "0.12", default-features = false }
 # The native column-writer API only: no `arrow` feature, so the arrow
@@ -113,7 +112,6 @@ crc = "3"
 # restore needs.
 crc-fast = { version = "1.10", default-features = false, features = ["std"] }
 percent-encoding = "2"
-proptest = "1"
 rand = "0.8"
 regex = "1"
 reqwest = { version = "0.12", default-features = false }
