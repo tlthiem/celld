@@ -464,7 +464,11 @@ TUNING:
   CELLD_LOG_HEDGE_MS              Duplicate a slow log append (default: adaptive; 0 disables)
   CELLD_LTX_TRUNCATE_PAGES        WAL pages before a truncate checkpoint (default: 128; Queues never truncate; 0 disables)
   CELLD_LTX_RETENTION_SECS        Grace in seconds before an owner deletes superseded epochs (default: unset, no deletion)
-  RUST_LOG                        Runtime log filter (default: info)
+  RUST_LOG                        Runtime log filter (default: info); POST
+                                  /log-level replaces it on a running node
+  CELLD_CONSOLE_LEVEL             Which console calls of a Worker write a log
+                                  line: off, error, warn, info or debug
+                                  (default: debug)
 
 Documentation: https://celld.dev/docs"#,
         shutdown_total_ms = celld::env_vars::DEFAULT_SHUTDOWN_TOTAL_MS,

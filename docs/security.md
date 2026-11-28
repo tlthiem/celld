@@ -183,6 +183,10 @@ response formats. These routes do not authenticate the caller:
 - `/do/<ID>` sends a direct request to an ordinary Durable Object.
 - `POST /shutdown` starts a graceful ownership handoff. `handoff=preserve`
   prepares a same-node reload.
+- `GET /log-level` reports the log filter and the console level, and
+  `POST /log-level` replaces them. A filter at `debug` or `trace` writes
+  more of the node's activity to its log, so the route belongs on the
+  private network with the others.
 
 `/do/<ID>` refuses every reserved runtime class, such as D1, Workflows, KV,
 and Queues, because their protocols can access application data. Use the
