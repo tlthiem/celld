@@ -4237,6 +4237,30 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     )
     .await?;
     let process_generation = actor.lease_spec.generation.clone();
+    // Held for the life of the process. What it proves about the process
+    // that ran here before is used only with CELLD_RECOVER_OWN_LEASE.
+    let (_session_lock, predecessor) =
+        match celld::session_lock::acquire(&data_dir, &format!("{node}/{process_generation}")) {
+            Ok(acquired) => acquired,
+            Err(error) => {
+                tracing::warn!(
+                    event = "session_lock_unavailable",
+                    %error,
+                    "could not take the data directory session lock"
+                );
+                (
+                    None,
+                    celld::session_lock::Predecessor::Unknown("the lock file is unavailable"),
+                )
+            }
+        };
+    if predecessor == celld::session_lock::Predecessor::Running {
+        tracing::warn!(
+            event = "session_lock_held",
+            "another process holds this data directory; one node id and one \
+             data directory belong to one process"
+        );
+    }
     let ownership_name = actor.ownership.name();
     // Keep the fleet reader beside the readiness task before the actor moves
     // to its isolated thread. Both handles share the same lease adapter, so
@@ -4337,6 +4361,23 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                 celld::node_log::eviction_policy_from_env()?,
             ));
             *actor.node_log.lock().unwrap() = Some(manager.clone());
+            if celld::env_vars::flag("CELLD_RECOVER_OWN_LEASE", false)? {
+                match &predecessor {
+                    celld::session_lock::Predecessor::Exited(session) => {
+                        tracing::info!(
+                            event = "predecessor_exit_proven",
+                            %session,
+                            "the previous process on this data directory has exited"
+                        );
+                        manager.set_exited_predecessor(session);
+                    }
+                    unproven => tracing::info!(
+                        event = "predecessor_exit_unproven",
+                        reason = unproven.reason(),
+                        "recovery waits for the predecessor lease to expire"
+                    ),
+                }
+            }
             // Recovery-before-install is fatal for every posture: the
             // predecessor's folded state lives in the lease record this
             // session is about to replace, and the install writes a fresh
@@ -4371,10 +4412,19 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     if let Err(error) = recovered.as_ref() {
                         eprintln!("celld predecessor recovery attempt {attempt} failed: {error:#}");
                     }
-                    // At least one full TTL between attempts, so a
-                    // refused-because-live predecessor lease has expired
-                    // by the retry.
-                    tokio::time::sleep(ttl_backoff.saturating_mul(attempt)).await;
+                    // A refused-because-live predecessor lease is retried
+                    // when it expires, not a full TTL later: after a crash
+                    // the old lease has two thirds of its life left at most,
+                    // and the difference was pure outage. Any other failure
+                    // keeps the TTL backoff.
+                    let backoff = ttl_backoff.saturating_mul(attempt);
+                    let wait = match manager.predecessor_lease_remaining().await {
+                        Some(remaining) => {
+                            (remaining + std::time::Duration::from_millis(25)).min(backoff)
+                        }
+                        None => backoff,
+                    };
+                    tokio::time::sleep(wait).await;
                 }
                 recovered.map_err(|error| {
                     anyhow::anyhow!(
