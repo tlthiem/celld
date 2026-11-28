@@ -6823,6 +6823,7 @@ ops! { OP_NAMES, install_op_functions,
         "__rpc_signal_unsubscribe" => op_rpc_signal_unsubscribe,
         "__do_id" => op_do_id,
         "__rpc_call" => op_rpc_call,
+        "__sql_read_only" => op_sql_read_only,
         "__sc_encode" => storage_ops::op_sc_encode,
         "__sc_decode" => storage_ops::op_sc_decode,
         "__structured_clone" => storage_ops::op_structured_clone,
@@ -8951,8 +8952,21 @@ fn op_rpc_signal_wait(
     rv.set(promise);
 }
 
-/// `__rpc_call(scope, name, method, argsSc)` -> Promise<Uint8Array>;
-/// arguments and result are V8 structured-clone bytes.
+/// Fork: `__sql_read_only(sql)` -> boolean: whether the text is one
+/// statement that provably only reads. The D1 binding asks before it marks a
+/// query as safe to send again.
+fn op_sql_read_only(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let sql = args.get(0).to_rust_string_lossy(scope);
+    rv.set_bool(celld_logic::sql::read_only(&sql));
+}
+
+/// `__rpc_call(scope, name, method, argsSc, readOnly?)` -> Promise<Uint8Array>;
+/// arguments and result are V8 structured-clone bytes. `readOnly` is set by
+/// the D1 and KV bindings alone, for a call that only reads.
 fn op_rpc_call(
     scope: &mut v8::PinScope,
     args: v8::FunctionCallbackArguments,
@@ -8962,6 +8976,7 @@ fn op_rpc_call(
     let name_value = args.get(1);
     let name = (!name_value.is_null_or_undefined()).then(|| name_value.to_rust_string_lossy(scope));
     let method = args.get(2).to_rust_string_lossy(scope);
+    let read_only = args.get(4).is_true();
     let args = RpcData::V8(view_bytes(args.get(3)).unwrap_or_default().into());
     let (tx, rx) = tokio::sync::oneshot::channel();
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::CellRpc);
@@ -8970,6 +8985,7 @@ fn op_rpc_call(
         name,
         method,
         args,
+        read_only,
         reply: tx,
     };
     let id = asyncrt::enqueue(async move {

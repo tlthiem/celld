@@ -5264,6 +5264,17 @@ class DurableObjectNamespace {
       if (prop === "then") return undefined;
       if (Reflect.has(_target, prop)) return Reflect.get(_target, prop);
       if (prop === "fetch") return doFetch;
+      // Fork: a call the D1 or KV binding proved to be a read. The host
+      // sends it again when its owner is lost while the call is in flight.
+      // The key is a symbol of this script, so application code cannot
+      // mark its own RPC.
+      if (prop === __celldReadCall) {
+        return async (method, args) => invoke(
+          async () => __rpcDes(await __rpc_call(
+            scope, dispatchName ?? null, method, __rpcOut(args, true), true,
+          )),
+        );
+      }
       if (typeof prop !== "string") return undefined;
       if (__cell.compat.fetcherGetPutDelete &&
           (prop === "get" || prop === "put" || prop === "delete"))
@@ -6005,6 +6016,8 @@ const __runtimeClass = (name, cls) => {
   __cell.doExports[name] = true;
   __runtimeClasses.add(name);
 };
+// Fork: the key of a stub's read call. See the stub's `get` trap.
+const __celldReadCall = Symbol("celld.readCall");
 // ---- KV ------------------------------------------------------------------
 // The namespace cell and the binding's client are `services/kv.js`, which the
 // workerd engine runs too; this is the host they run against here.
@@ -6032,6 +6045,8 @@ const {
   // behaviour.
   btoa: (bytes) => $$btoa(bytes),
   atob: (text) => $$atob(text, true),
+  // Fork: `get` and `list` only read, so the host may send them again.
+  readCall: (stub, method, args) => stub[__celldReadCall](method, args),
 });
 
 __runtimeClass("__KvNamespace", __KvNamespaceCell);
@@ -7873,6 +7888,14 @@ class D1Database {
   }
   async _query(statements) {
     try {
+      // Fork: a query whose every statement only reads is marked, so the
+      // host sends it again when the database's owner is lost in flight.
+      // The classifier is the host's; anything it does not recognize is a
+      // write, and a write is never sent twice.
+      if (statements.length > 0 &&
+          statements.every((statement) => __sql_read_only(String(statement.sql)))) {
+        return await this._stub[__celldReadCall]("__d1Query", [statements]);
+      }
       return await this._stub.__d1Query(statements);
     } catch (error) {
       if (__d1IsFamilyError(error && error.message)) throw error;
@@ -7885,7 +7908,11 @@ class D1Database {
         sql: statement._sql,
         params: statement._params,
       }));
-      const results = await this._stub.__d1Batch(encoded);
+      const readOnly = encoded.length > 0 &&
+        encoded.every((statement) => __sql_read_only(String(statement.sql)));
+      const results = readOnly
+        ? await this._stub[__celldReadCall]("__d1Batch", [encoded])
+        : await this._stub.__d1Batch(encoded);
       return results.map(__d1PublicResult);
     } catch (error) {
       if (__d1IsFamilyError(error && error.message)) throw error;

@@ -64,3 +64,49 @@ fn a_stale_and_unreachable_route_still_terminates() {
     );
     assert_eq!(dispatcher.retry(Attempt::NeverConnected, 0), Retry::Stop);
 }
+
+// ---- calls that only read (0.6.3-fc.4) ----------------------------------
+
+#[test]
+fn a_read_whose_owner_died_in_flight_is_sent_again_until_the_deadline() {
+    let mut dispatcher = Dispatcher::default();
+    let lost = Attempt::Ambiguous.of_read();
+    assert_eq!(lost, Attempt::Repeatable);
+    assert_eq!(dispatcher.retry(lost, 15_000), Retry::Redispatch);
+    // The owner's lease has not expired yet: wait and resolve again.
+    for remaining in [14_000, 6_000, 1] {
+        assert_eq!(
+            dispatcher.retry(lost, remaining),
+            Retry::RedispatchAfterBackoff
+        );
+    }
+    assert_eq!(dispatcher.retry(lost, 0), Retry::Stop);
+}
+
+#[test]
+fn a_read_changes_nothing_about_the_other_outcomes() {
+    assert_eq!(Attempt::NotOwner.of_read(), Attempt::NotOwner);
+    assert_eq!(Attempt::NeverConnected.of_read(), Attempt::NeverConnected);
+    // A write keeps the old result whatever was retried before it.
+    let mut dispatcher = Dispatcher::default();
+    assert_eq!(
+        dispatcher.retry(Attempt::Repeatable, 15_000),
+        Retry::Redispatch
+    );
+    assert_eq!(dispatcher.retry(Attempt::Ambiguous, 15_000), Retry::Stop);
+}
+
+#[test]
+fn a_read_and_an_unstarted_call_share_one_immediate_retry() {
+    // One free retry for each ownership generation, whichever failure
+    // spends it: a dead owner must not be asked twice without a wait.
+    let mut dispatcher = Dispatcher::default();
+    assert_eq!(
+        dispatcher.retry(Attempt::NeverConnected, 15_000),
+        Retry::Redispatch
+    );
+    assert_eq!(
+        dispatcher.retry(Attempt::Repeatable, 15_000),
+        Retry::RedispatchAfterBackoff
+    );
+}

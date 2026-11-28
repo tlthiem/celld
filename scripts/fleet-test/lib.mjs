@@ -168,7 +168,8 @@ export function startNode(node) {
     "--internal-listen", `127.0.0.1:${base + 21 + node.index}`,
     "--advertise", node.advertise ?? `127.0.0.1:${base + 21 + node.index}`,
   ];
-  if (node.peer) args.push("--peer-listen", `127.0.0.1:${peerPort(node)}`, "--peer-advertise", `127.0.0.1:${peerPort(node)}`);
+  // `peerAdvertise` is a port other than the listener's: a relay in front.
+  if (node.peer) args.push("--peer-listen", `127.0.0.1:${peerPort(node)}`, "--peer-advertise", `127.0.0.1:${node.peerAdvertise ?? peerPort(node)}`);
   if (node.region) args.push("--node-region", node.region);
   const log = fs.openSync(path.join(work, "logs", `${node.name}.log`), "a");
   fs.writeSync(log, `\n--- start ${node.name} ${new Date().toISOString()} ${node.bin} ${args.join(" ")}\n`);
@@ -314,4 +315,83 @@ export function peerHeaders(keyHex, { method, pathAndQuery, body = "", source = 
     "x-cells-peer-body-sha256": bodyHash,
     "x-cells-peer-signature": crypto.createHmac("sha256", Buffer.from(keyHex, "hex")).update(canonical).digest("hex"),
   };
+}
+
+// ── A WebSocket client, and a relay that can lose its connections ──────────
+
+/**
+ * Open a WebSocket to a cell through `node` and send one message every
+ * `everyMs`. Records each id with the socket state at the send, the ids the
+ * cell acknowledged, and the close. `closed` resolves with the close code.
+ */
+export function editor(node, cell, prefix, everyMs = 5) {
+  const sent = [];
+  const acked = new Set();
+  let serial = 0;
+  let timer;
+  let resolveOpen;
+  let resolveClosed;
+  const opened = new Promise((resolve) => (resolveOpen = resolve));
+  const closed = new Promise((resolve) => (resolveClosed = resolve));
+  const socket = new WebSocket(`${pub(node).replace(/^http/, "ws")}/cell/${cell}`);
+  socket.onopen = () => {
+    resolveOpen(true);
+    timer = setInterval(() => {
+      const id = `${prefix}-${serial++}`;
+      // Only a message sent on an open socket counts: a client knows that a
+      // send on a closing socket goes nowhere.
+      if (socket.readyState !== WebSocket.OPEN) return;
+      sent.push(id);
+      socket.send(JSON.stringify({ id }));
+    }, everyMs);
+  };
+  socket.onmessage = (event) => acked.add(JSON.parse(event.data).id);
+  socket.onerror = () => resolveOpen(false);
+  socket.onclose = (event) => {
+    clearInterval(timer);
+    resolveOpen(false);
+    resolveClosed(event.code);
+  };
+  return { sent, acked, opened, closed, close: () => socket.close(1000) };
+}
+
+/**
+ * A TCP relay on `listenPort` to `targetPort`. `blackhole()` makes every
+ * connection that is open now silent in both directions without closing
+ * it, as a NAT or an ingress that forgot the flow. New connections work.
+ */
+export function relay(listenPort, targetPort) {
+  let generation = 0;
+  const sockets = new Set();
+  const server = net.createServer((client) => {
+    const born = generation;
+    const upstream = net.connect(targetPort, "127.0.0.1");
+    for (const socket of [client, upstream]) {
+      socket.setNoDelay(true);
+      sockets.add(socket);
+      socket.on("error", () => {});
+    }
+    const pipe = (from, to) => {
+      from.on("data", (chunk) => {
+        if (born === generation && !to.destroyed) to.write(chunk);
+      });
+      from.on("close", () => {
+        sockets.delete(from);
+        if (born === generation) to.destroy();
+      });
+    };
+    pipe(client, upstream);
+    pipe(upstream, client);
+  });
+  return new Promise((resolve) => {
+    server.listen(listenPort, "127.0.0.1", () =>
+      resolve({
+        blackhole: () => generation++,
+        close: () => {
+          server.close();
+          for (const socket of sockets) socket.destroy();
+        },
+      }),
+    );
+  });
 }

@@ -12,6 +12,11 @@ export class Probe extends DurableObject {
   async fetch(request) {
     const url = new URL(request.url);
     const id = this.ctx.id.toString();
+    if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+      const pair = new WebSocketPair();
+      this.ctx.acceptWebSocket(pair[0]);
+      return new Response(null, { status: 101, webSocket: pair[1] });
+    }
     if (url.pathname.endsWith("/put")) {
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO item (id) VALUES (?)", url.searchParams.get("id"));
       return Response.json({ ok: true, cell: id });
@@ -29,6 +34,20 @@ export class Probe extends DurableObject {
     }
     const ids = this.ctx.storage.sql.exec("SELECT id FROM item ORDER BY id").toArray().map((row) => row.id);
     return Response.json({ cell: id, ids });
+  }
+
+  // One message is one row. The answer is the acknowledgement: celld holds
+  // it until the row is durable.
+  async webSocketMessage(ws, message) {
+    const { id } = JSON.parse(message);
+    this.ctx.storage.sql.exec("INSERT OR REPLACE INTO item (id) VALUES (?)", id);
+    ws.send(JSON.stringify({ id }));
+  }
+
+  async webSocketClose(ws, code) {
+    try {
+      ws.close(code === 1005 || code === 1006 ? 1000 : code);
+    } catch {}
   }
 }
 

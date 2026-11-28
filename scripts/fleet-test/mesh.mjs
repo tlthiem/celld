@@ -7,8 +7,8 @@ import crypto from "node:crypto";
 import path from "node:path";
 import tls from "node:tls";
 import {
-  base, call, celld, check, defineNode, freezeS3, healthy, internal, nodeLog, nodes, note, now, ownerOf, peerHeaders,
-  peerPort, plainExchange, root, s3get, s3list, s3put, section, signal, sleep, startNode, startS3, state, tlsRequest,
+  base, call, celld, check, defineNode, editor, freezeS3, healthy, internal, nodeLog, nodes, note, now, ownerOf, peerHeaders,
+  peerPort, plainExchange, relay, root, s3get, s3list, s3put, section, signal, sleep, startNode, startS3, state, tlsRequest,
   until, waitExit, waitHealthy,
 } from "./lib.mjs";
 
@@ -62,8 +62,11 @@ export async function run() {
   if (wanted("certs")) await certificateChecks();
   if (wanted("balance")) await balancing();
   if (wanted("drain")) await drain();
+  if (wanted("sockets")) await socketsAcrossAHandoff();
+  if (wanted("reads")) await readsAcrossAnOwnerLoss();
   if (wanted("spread")) await spreadWaits();
   if (wanted("loss")) await regionLoss();
+  if (wanted("tunnel")) await deadTunnel();
 }
 
 // ── Requests cross nodes over TLS ──────────────────────────────────────────
@@ -331,6 +334,104 @@ async function drain() {
   check("a1 and a2 are back", true);
 }
 
+// ── A WebSocket across a handoff (0.6.3-fc.4) ──────────────────────────────
+
+/** The ids in `sent` that the cell does not hold, read through `node`. */
+async function missingFrom(node, cell, sent) {
+  const stored = await until(`${cell} to answer through ${node.name}`, 30, async () => {
+    const response = await read(node, cell);
+    return response.status === 200 ? new Set(response.json.ids) : null;
+  });
+  return sent.filter((id) => !stored.has(id));
+}
+
+async function socketsAcrossAHandoff() {
+  section("a WebSocket message sent before the 1012 close reaches the object");
+  // The owner stops. One client is connected to the owner, one through a
+  // node in the other region, which relays its socket to the owner. Both
+  // send a message every 5 ms until they see the close.
+  const cell = await warmCell(b1, "ws-owner");
+  const direct = editor(b1, cell.name, "direct");
+  const relayed = editor(a1, cell.name, "relayed");
+  check("two sockets open on a cell of b1: one direct, one relayed by a1", (await direct.opened) && (await relayed.opened));
+  await sleep(1000);
+  signal(b1, "SIGTERM");
+  const codes = await Promise.all([direct.closed, relayed.closed]);
+  const exit = await waitExit(b1, 60);
+  check("b1 stops; both sockets close with 1012", exit.code === 0 && codes.every((code) => code === 1012), `exit ${exit.code}, close codes ${codes}`);
+  const lostDirect = await missingFrom(b2, cell.name, direct.sent);
+  const lostRelayed = await missingFrom(b2, cell.name, relayed.sent);
+  check(
+    "every message a client sent on its open socket is stored, acknowledged or not",
+    lostDirect.length === 0 && lostRelayed.length === 0,
+    `direct: sent ${direct.sent.length}, acknowledged ${direct.acked.size}, lost ${lostDirect.length} ${lostDirect.slice(0, 3)}; ` +
+      `relayed: sent ${relayed.sent.length}, acknowledged ${relayed.acked.size}, lost ${lostRelayed.length} ${lostRelayed.slice(0, 3)}`,
+  );
+  startNode(b1);
+  await waitHealthy(b1);
+
+  // The relaying node stops. The owner stays, and the relay must hand it
+  // what the client sent before the client saw the relay's close.
+  const kept = await warmCell(b2, "ws-relay");
+  const through = editor(a2, kept.name, "through");
+  check("a socket open through a2 on a cell of b2", await through.opened);
+  await sleep(1000);
+  signal(a2, "SIGTERM");
+  const code = await through.closed;
+  const exit2 = await waitExit(a2, 60);
+  const lostThrough = await missingFrom(b2, kept.name, through.sent);
+  check(
+    "a2 stops; the socket it relayed closes with 1012 and no message is lost",
+    exit2.code === 0 && code === 1012 && lostThrough.length === 0,
+    `exit ${exit2.code}, close code ${code}, sent ${through.sent.length}, acknowledged ${through.acked.size}, lost ${lostThrough.length} ${lostThrough.slice(0, 3)}`,
+  );
+  check("the cell of the relayed socket stayed on b2", (await ownerOf(bucket, kept.cell)) === "node-b2");
+  startNode(a2);
+  await waitHealthy(a2);
+}
+
+// ── Reads in flight when their owner is lost (0.6.3-fc.4) ──────────────────
+
+async function readsAcrossAnOwnerLoss() {
+  section("D1 reads in flight when the owner of the database is killed");
+  await call(a1, "/d1/put?id=reads");
+  const record = (await s3list(bucket, "cells/")).find((key) => key.includes("D1Database") && key.endsWith("/own.json"));
+  const owner = nodes.get(JSON.parse(await s3get(bucket, record)).node);
+  const other = all.find((node) => node !== owner && node.region === owner.region);
+  check("the database has an owner, and its region has a second node", Boolean(owner && other), `${owner?.name}, reads through ${other?.name}`);
+  const before = (await state(other)).waits;
+  let reading = true;
+  const results = [];
+  const reader = async () => {
+    while (reading) {
+      const response = await call(other, "/d1", 30_000);
+      results.push({ status: response.status, ms: response.ms, text: response.status === 200 ? "" : response.text.slice(0, 120) });
+    }
+  };
+  const readers = Array.from({ length: 8 }, reader);
+  await sleep(1500);
+  // The process dies with reads on the wire, and a new one answers the
+  // tunnel handshake a second later: both failures that used to reach the
+  // Worker as "remote RPC transport failed".
+  signal(owner, "SIGKILL");
+  await waitExit(owner, 10);
+  await sleep(1000);
+  startNode(owner);
+  await waitHealthy(owner);
+  await sleep(1500);
+  reading = false;
+  await Promise.all(readers);
+  const failed = results.filter((result) => result.status !== 200);
+  const after = (await state(other)).waits;
+  check(
+    "every read through the other node is answered, also the ones in flight at the kill",
+    failed.length === 0,
+    `${results.length} reads, ${failed.length} failed ${JSON.stringify(failed.slice(0, 3))}; slowest ${Math.max(...results.map((result) => result.ms))} ms; reads sent again ${after.reads_resent - before.reads_resent}`,
+  );
+  const written = await call(other, "/d1/put?id=after-loss", 30_000);
+  check("the database takes a write afterwards", written.status === 200, `${written.status} ${written.text.slice(0, 80)}`);
+}
+
 // ── An acknowledgement needs a copy outside the region, or the bucket ─────
 
 /** Cells that `node` owns and holds in memory right now. */
@@ -521,4 +622,37 @@ async function regionLoss() {
   const have = new Set(back.json?.ids ?? []);
   check("lon returns: its nodes rejoin and serve the cells through waw", back.status === 200 && cells[0].acked.every((id) => have.has(id)), `${back.status}, ${have.size} rows for ${cells[0].acked.length} acknowledged writes`);
   void base; void internal; void s3list;
+}
+
+// ── An idle tunnel whose path died without a reset (0.6.3-fc.4) ────────────
+
+async function deadTunnel() {
+  section("an idle peer tunnel whose path died silently");
+  // A fifth node that peers reach only through a relay, as through an
+  // ingress or a NAT. Its region has no other node, so every call to its
+  // cells crosses the relay over TLS.
+  const relayPort = base + 58;
+  const path = await relay(relayPort, base + 41 + 4);
+  const c1 = defineNode("node-c1", 4, { ...common, region: "ber", peerAdvertise: relayPort, env });
+  startNode(c1);
+  await waitHealthy(c1);
+  const cell = await warmCell(c1, "tunnel");
+  for (let index = 0; index < 3; index++) await read(b1, cell.name);
+  const warm = await read(b1, cell.name);
+  check("b1 reads a cell of c1 through the relay", warm.status === 200, `${warm.status} in ${warm.ms} ms`);
+  // The pooled tunnels sit idle, then every open connection goes silent.
+  await sleep(3000);
+  const before = (await state(b1)).waits;
+  path.blackhole();
+  const reads = await Promise.all([read(b1, cell.name, 15_000), read(b1, cell.name, 15_000), put(b1, cell.name, "after", 15_000)]);
+  const after = (await state(b1)).waits;
+  check(
+    "calls after the path died are answered on a new tunnel, in under 2 s",
+    reads.every((response) => response.status === 200 && response.ms < 2000) && after.tunnel_probes_failed > before.tunnel_probes_failed,
+    `${reads.map((response) => `${response.status} in ${response.ms} ms`).join(", ")}; probes failed ${after.tunnel_probes_failed - before.tunnel_probes_failed}`,
+  );
+  check("/state reports the waits of forwarded calls", ["route_over_1s", "tunnel_over_1s", "tunnel_timed_out", "owner_answer_over_1s", "reads_resent"].every((key) => Number.isInteger(after[key])), JSON.stringify(after));
+  signal(c1, "SIGTERM");
+  await waitExit(c1, 60);
+  path.close();
 }

@@ -1445,6 +1445,7 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
         name,
         method,
         args,
+        read_only,
         reply,
     } = call;
     let result = async {
@@ -1514,7 +1515,13 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                 // Classify failures before response decoding. An explicit stale
                 // owner ran nothing; a failed or truncated reply after execution
                 // remains ambiguous and cannot justify another RPC invocation.
+                //
+                // Fork: a call that only reads is the exception. Its owner
+                // may have run it, and running it again changes nothing,
+                // so a transport failure after the send waits for the next
+                // owner like a call that never started.
                 let attempt = match &response {
+                    Err(error) if read_only => Some(classify_remote_attempt(error).of_read()),
                     Err(error) => Some(classify_remote_attempt(error)),
                     Ok(response)
                         if response
@@ -1539,7 +1546,12 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                         .retry(&app, &scope, attempt, None, Some("rpc"))
                         .await
                     {
-                        RemoteRetryOutcome::Ready => continue,
+                        RemoteRetryOutcome::Ready => {
+                            if attempt == celld_logic::routing::Attempt::Repeatable {
+                                celld::waits::count(&celld::waits::READS_RESENT);
+                            }
+                            continue;
+                        }
                         RemoteRetryOutcome::Cancelled => {
                             unreachable!("RPC route waits have no cancel")
                         }
@@ -1563,12 +1575,35 @@ async fn dispatch_rpc_call(app: AppHandle, call: RpcCallReq) {
                     "remote RPC failed with {}",
                     response.status()
                 );
-                let body = response
-                    .into_body()
-                    .collect()
-                    .await
-                    .map_err(|error| anyhow::anyhow!("remote RPC body: {error}"))?
-                    .to_bytes();
+                let body = match response.into_body().collect().await {
+                    Ok(body) => body.to_bytes(),
+                    // The owner was lost while it answered. The answer of a
+                    // read is asked for again.
+                    Err(error) if read_only => {
+                        match dispatcher
+                            .retry(
+                                &app,
+                                &scope,
+                                celld_logic::routing::Attempt::Repeatable,
+                                None,
+                                Some("rpc"),
+                            )
+                            .await
+                        {
+                            RemoteRetryOutcome::Ready => {
+                                celld::waits::count(&celld::waits::READS_RESENT);
+                                continue;
+                            }
+                            RemoteRetryOutcome::Cancelled => {
+                                unreachable!("RPC route waits have no cancel")
+                            }
+                            RemoteRetryOutcome::Stop => {
+                                anyhow::bail!("remote RPC body: {error}")
+                            }
+                        }
+                    }
+                    Err(error) => anyhow::bail!("remote RPC body: {error}"),
+                };
                 return Ok(if expects_structured_response {
                     celld::js::RpcData::V8(body)
                 } else {

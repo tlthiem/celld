@@ -32,6 +32,7 @@ pub mod region;
 pub mod restore;
 pub mod routing;
 pub mod schedule;
+pub mod sql;
 pub mod sqlite;
 pub mod sweep;
 pub mod wake;
