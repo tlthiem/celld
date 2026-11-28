@@ -39,7 +39,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 ctr = "0.9"
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.7", features = ["multipart"] }
+axum = { version = "0.8", features = ["multipart"] }
 base64 = "0.22"
 bytes = "1"
 celld-logic = { path = "crates/logic" }
@@ -56,7 +56,7 @@ encoding_rs = "0.8"
 # without upstream calling that a break, and a caret range would take it. Deno
 # Land maintains fastwebsockets, so celld carries that risk knowingly; the
 # version is exact to keep the upgrade a decision rather than a surprise.
-fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "with_axum", "unstable-split"] }
+fastwebsockets = { version = "=0.8.1", default-features = false, features = ["upgrade", "unstable-split"] }
 flate2 = "1"
 futures-util = "0.3"
 getrandom = "0.3"
