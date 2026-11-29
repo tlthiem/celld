@@ -80,9 +80,11 @@ The fork checks a change with these steps:
 - `scripts/smoke.sh` starts `celld dev` on example projects and checks their
   responses: a Worker, a rebuild after an edit, a Durable Object across a
   restart, KV, D1, R2, a hibernating WebSocket, a promise that requests of
-  one isolate share (`scripts/smoke/shared`), and a self-test Worker
-  (`scripts/smoke/selftest`) that checks Web Crypto against fixed vectors,
-  compression, HTMLRewriter, URLPattern, and outbound HTTP and TLS.
+  one isolate share (`scripts/smoke/shared`), a node without a deployment
+  (its answers on both listeners, and `POST /shutdown`), and a self-test
+  Worker (`scripts/smoke/selftest`) that checks Web Crypto against fixed
+  vectors, compression, HTMLRewriter, URLPattern, `cloudflare:email`, and
+  outbound HTTP and TLS.
 - A release candidate runs the smoke test against each release binary and
   against the binary inside the container image.
 
@@ -92,13 +94,16 @@ fleet, a cloud bucket, a takeover, or telemetry.
 `scripts/fleet-test.sh` runs a fleet: several `celld` processes on one
 machine against a local S3 server ([versitygw](https://github.com/versity/versitygw),
 path in `VERSITYGW`). It is not part of CI, because CI has no S3 server. Run
-both modes before a release that touches the peer protocol, the leases, or
-the log tier:
+`mesh` and `upgrade` before a release that touches the peer protocol, the
+leases, or the log tier, and `ops` before one that touches deployments, the
+reserved cells (cron, queues, workflows), or the operator routes:
 
 ```sh
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh mesh
 VERSITYGW=path/to/versitygw CELLD_UPSTREAM=path/to/celld-0.6.3 \
   CELLD_FC1=path/to/celld-0.6.3-fc.1 scripts/fleet-test.sh upgrade
+VERSITYGW=path/to/versitygw CELLD_PREVIOUS=path/to/previous/celld \
+  scripts/fleet-test.sh ops
 ```
 
 `mesh` starts four nodes in two regions with TLS peer listeners and an
@@ -108,7 +113,13 @@ balancing and drain by region, WebSockets across a handoff, reads across the
 loss of their owner, a restart of every node within seconds under load, the
 durability spread, the loss of a region, and a peer tunnel whose path died. `upgrade` rolls three nodes under load from upstream v0.6.3 to
 0.6.3-fc.1 to the current build, then enables the peer listeners node by
-node. The header of the script lists the settings. The test freezes and
+node. `ops` starts three nodes with a Worker that has cron triggers, a queue
+with a dead-letter queue, a workflow and a Durable Object, checks the
+`/introspect/` routes and their actions against that activity, and then
+runs a gradual deployment under load: a canary at 10%, a restart of every
+node, 50%, the promotion, and a second canary that is aborted. It measures
+the share of 3000 request keys at each step and reads every acknowledged
+write back at the end. The header of the script lists the settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
 between datacenters.
 
@@ -220,6 +231,243 @@ is not affected.
 
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
+
+### 0.6.3-fc.6
+
+Based on 0.6.3-fc.5. No lease timing, takeover rule or peer protocol
+version changes, so a fleet rolls from fc.5 node by node, and back. The
+bucket gains one optional member in `deploy/current.json` (`canary`),
+which an older node ignores.
+
+#### Nothing told an operator what ran besides HTTP
+
+**What was missing.** A node reported its cells in `/state` and nothing
+else. Whether a cron trigger ran, how deep a queue was, which workflow
+instances were stuck and which node owned a Durable Object could only be
+read from application logs or from the bucket by hand. `celld queue info`
+existed, with three numbers.
+
+**The patch.** `/introspect/` on the internal listener
+(`crates/celld/main/introspect.rs`, `crates/celld/introspect.rs`); the
+routes and their fields are in `README.md`, "See what the fleet runs
+besides HTTP".
+
+- **Cron triggers.** The cron cell records each run (occurrence, start,
+  duration, outcome, error, attempt, node) and keeps the last 50 in its
+  storage: one write for each occurrence, after the handlers. It answers
+  `info` with the next run of each expression and `trigger` runs one
+  expression's handler at once, serialized with a running occurrence. The
+  cell left the unauthenticated `/do/` route, because it can now run user
+  code on request.
+- **Queues.** `info` with `detail: true` adds the waiting, delayed,
+  in-flight and moving messages and the consumer settings, and five
+  counters kept in the queue's meta table in the transaction of the row
+  change they count: `delivered`, `acked`, `retried`, `deadLettered`,
+  `dropped`. The in-flight read uses the lease index.
+- **Workflows.** A step record carries `startedMs` and `endedMs`. The
+  workflow cell answers `describe` with the instance and one page of its
+  steps, and takes `pause`, `resume`, `restart` and `terminate` as operator
+  calls. Each workflow has one more cell of its class, named
+  `.index/<workflow>`, with one row for each instance. An instance reports
+  its status there at the end of each run of its alarm and of each call
+  that can change it, one report at a time and each read from the ledger
+  when it is sent, and only when the status differs from the last one it
+  reported. A run longer than one second is reported as `running`
+  meanwhile. `create()` does not report: the alarm it arms does. The
+  report waits at most 2 s and never fails the instance.
+- **Durable Objects.** Classes come from the deployment, instances from a
+  paged listing of `cells/<Class>:` in the bucket with one ownership record
+  read for each row, and the alarm, last activity, state and file size
+  from the core of the node that holds the instance (`State::cell_view`,
+  read-only).
+
+A read answers for the fleet when one cell owns the state or it comes from
+the bucket (`"scope": "fleet"`), and for the node otherwise. A page makes
+at most `limit` cell calls or bucket reads, 16 at a time, each with a 5 s
+deadline. A `GET` is unauthenticated like `/state` and returns no message
+body, workflow parameter or step result. A `POST` needs the fleet HMAC of
+`/runtime/` and `write=1`.
+
+**Not changed.** The steps a queue, a workflow or a cron trigger takes are
+the same; the additions are counters and records beside them. A queue
+that an fc.5 node owns answers `info` without the new members, an fc.5
+workflow cell and cron cell do not answer the new calls, and the routes
+report that as `error` on the entry. Records written by fc.6 are ignored
+by fc.5.
+
+**Limits.** The workflow index is eventually consistent: an instance
+created before fc.6 appears when it next runs, and a report lost with a
+node is sent again then. The instance count of a class reads at most
+10,000 keys and is cached for 30 s. `storage.bytes` of one instance counts
+only what reached the instance's own prefix in the bucket; the owner's
+`storageBytes` is the size on its disk.
+
+#### A deployment was all or nothing
+
+**What was missing.** `celld deploy` moved every request and every Durable
+Object to the new version within one poll interval. The pointer had a
+`rollout.percent` member that nothing read.
+
+**The design.** The pointer names the stable version and, in an optional
+`canary` member, a second deployment of the same script with its share
+(`README.md`, "Deploy to a share of the traffic"). The smallest mechanism
+that is sound:
+
+- **One split, derived everywhere.** `celld_logic::rollout` hashes a key
+  with the canary's version id to one of 10,000 buckets (FNV-1a and the
+  SplitMix64 finalizer; the crate has no dependencies). A bucket below the
+  share runs the canary. The function has no other input, so every node
+  that read the pointer agrees, a key keeps its version across nodes and
+  restarts, and a growing share only adds keys.
+- **Requests.** `handle_ingress` picks the generation for a request once
+  (override header, sticky key, or a draw) and serves its assets and its
+  Worker from it.
+- **Durable Objects.** A node holds a second generation beside the current
+  one (`Generations::canary`). `start_cell` places a cell on the generation
+  its scope hashes to. The decision core gets the split with
+  `Event::GenerationChanged` and its swap pump moves a resident cell when
+  `cell.generation` is not the generation the cell belongs on, by the
+  rules and with the code that move a cell at a deployment. The shell and
+  the core call the same function with the same split.
+- **Shared cells.** D1, KV, queue and cron cells are one cell for both
+  versions and run the stable one. A queue's consumer attachment keeps
+  naming the stable deployment, so the canary's graph is loaded without
+  the attachment check (`DeploymentGraph::load_canary`).
+- **Moves.** `set`, `promote` and `abort` are one conditional write of the
+  pointer each (`crates/celld/rollout.rs`). A promotion also writes the
+  queue attachments and the script's named pointer first, in the order a
+  deploy uses, and the node that served the canary makes its generation
+  the current one without building it again.
+
+**The invariants.** The lease, epoch, takeover and acknowledgement code is
+unchanged. A cell that changes version stops and starts its runtime at the
+epoch it holds, on the open database, as a deployment swap does: no
+ownership record is read or written (asserted in
+`crates/logic/tests/rollout.rs`). One writer per epoch holds because the
+owner of a cell did not change; which version the owner runs is not part
+of ownership. No acknowledged write is lost because the swap happens at
+the safe point the deployment swap uses, behind the same output gate.
+
+**Limits.** Stated in the README section: shared storage and D1
+migrations, no canary for `queue()`, `scheduled()` and `containers`, every
+node on fc.6, counters for public requests only. Two more:
+
+- A node holds two built generations during a canary: two sets of warm
+  stateless isolates.
+- While nodes read the pointer at different moments (one poll interval),
+  a key or an instance can be served by the old split on one node and the
+  new one on another, as two versions overlap during any deployment.
+
+**New settings and fields.** No environment variable. `celld deploy
+--canary PERCENT`, `celld deployment status|canary|promote|abort`,
+`GET /deployment`, `POST /deployment/canary|promote|abort`,
+`POST /reload?soft=1` (look at the pointer now, rebuild nothing that did
+not change), the request headers `x-celld-version` and `x-celld-version-key`, `deployment.canary`
+in `/state`, `canary` and `canaryError` in the answer of `POST /reload`.
+New log events: `deployment_canary_started`, `deployment_canary_share`,
+`deployment_canary_promoted`, `deployment_canary_ended`,
+`deployment_canary_failed`, `deployment_step`, `introspect_action`.
+
+#### A node without a deployment answered nobody
+
+**What was seen.** A node started before the first `celld deploy`. Health
+checks against it hung until their client gave up, connections piled up
+(754 unaccepted on a Linux host within minutes; on macOS the kernel reset
+new connections once 128 waited), and `POST /shutdown` on the internal
+listener timed out during a drain.
+
+**What happened.** The node binds its public and its internal listener
+early, then waits for `deploy/current.json`, and the accept loops start
+after that wait. Until a deployment existed, every connection to either
+listener stayed in the kernel's listen queue. The same on upstream v0.6.3
+and on 0.6.3-fc.5: 3 s without an answer on `/.well-known/celld/health`,
+on `/state` and on `POST /shutdown`, in each case until the client's
+timeout.
+
+**The patch.** `crates/celld/main/standby.rs` serves both listeners while
+the wait lasts. The health path answers `503` with
+`{"ok":false,"reason":"no_deployment"}`, every other public path `503` with
+`Retry-After: 2`, each with `x-celld-state: no-deployment`. On the internal
+listener `POST /shutdown` answers `200` and ends the process with exit code
+0 (the node has no lease and no cell, so there is nothing to hand off),
+`/log-level` works, `/state` answers `503` with `"awaiting_deployment":
+true`. Every answer closes its connection, so none of them lives into
+normal operation. At most 1024 connections are served at a time.
+
+**Not changed.** The wait itself, and what the node does when the
+deployment arrives: it serves it without a restart. A node that finds a
+deployment when it starts does not answer early: the connections that
+arrive while it builds wait in the listen queue and are served by the
+deployment, which is what lets a restart under load answer every request. SIGTERM ends a waiting
+node at once, as before. The peer listener is not served during the wait;
+no peer dials a node without a lease.
+
+**Verify.** `scripts/smoke.sh` starts a node on an empty local store and
+checks the four answers and the exit code. `scripts/fleet-test.sh ops`
+starts a node against an empty bucket: the health path answered 601 ms
+after the process started, 600 connections opened at once were all
+answered `503`, `POST /shutdown` on a second waiting node was answered and
+the process exited with code 0 107 ms later, and the first node served
+the deployment 3.3 s after its start, in the same process. The first
+version of the patch answered too early: a node that restarts with a
+deployment present read the pointer for a few milliseconds and told the
+requests that arrived then that it had no deployment. The `mesh` restart
+check caught it (72 of its requests got that `503`), and the node now
+answers early only after it has found no deployment.
+
+#### `cloudflare:email` threw at construction
+
+The module was a stub, so `new EmailMessage(from, to, raw)` threw before a
+platform's mail binding saw the message. It exports Cloudflare's class
+now: read-only `from`, `to` and `raw` (a string or a `ReadableStream`).
+celld sends no mail. The smoke self-test imports the module and
+constructs a message.
+
+#### Verify
+
+`cargo clippy --profile lab --all-targets -- -D warnings` is clean, and
+`cargo test --profile lab` runs 103 tests: 16 in
+`crates/logic/tests/rollout.rs` (the share of 100,000 keys of four shapes
+is within 0.5 points of 1%, 10%, 50% and 90%; a growing share only adds
+keys; a canary moves exactly the cells the split assigns to it, with no
+ownership effect; an abort and a promotion move the others), four for the
+counters and the pointer in `crates/celld/rollout.rs`, and four for the
+version and key headers in `crates/celld/main/deployment.rs`.
+
+`scripts/smoke.sh` with the 0.6.3-fc.5 binary as the previous release
+passes, with the upgrade and the rollback of a Durable Object and a D1
+database. `scripts/fleet-test.sh mesh` passes its 86 checks (74,368
+requests in the 20 s in which every node restarts three times, none
+failed) and `upgrade` its 16.
+
+`scripts/fleet-test.sh ops` (three nodes, a local S3 server, 80 checks):
+
+| step | result |
+| --- | --- |
+| cron | both triggers with their next run; a manual run of each (one fails, with its message); the scheduled run on the minute with its duration and node; an unsigned action `401`, one without `write=1` `403`, `/do/.cron:<script>` `403` |
+| queue | 5 jobs acknowledged, 2 retried once and dead-lettered, 1 delayed: `delivered` 9, `acked` 5, `retried` 2, `deadLettered` 2, backlog 1, dead-letter queue 2; pause keeps 3 new messages, resume delivers them; redrive 1, purge 2 |
+| workflow | four instances: `complete` 1, `waiting` 2, `errored` 1; the filter by status and the paging; the failed step with its error and times; pause, resume, terminate, restart, each followed by the index |
+| Durable Objects | 25 instances counted from the bucket; the nodes' own counts add up to 25; three pages of 10 list each once with its owner; the owner reports state, size, last activity and the one alarm |
+| canary at 10% | 10.00% of 3000 keys, each key the same on three nodes; 33 of 359 objects in memory (9.2%); 600 asset requests, each the asset of its key's version; 10.73% of 1500 `X-Forwarded-For` addresses; 9.87% of 3000 requests without a key |
+| every node restarts | no request failed; 0 of 3000 keys and 0 of 324 objects changed version |
+| 50% | 50.67% of the keys; none of the 300 keys of the first tenth left the canary; 164 of 326 objects (50.3%) |
+| promotion | every key and object on the promoted version; the queue's consumer attachment and the script's pointer moved; no node holds the old version |
+| a second canary at 20% | 19.17% of the keys, 54 of them also in the first tenth of the first canary; an fc.5 node that joins serves the stable version to 300 of 300 keys; `celld deployment abort` moves every key and object back |
+| a canary whose module throws at load | every node reports `canaryError`, the stable version serves 3000 of 3000 keys, the abort clears it |
+| the whole gradual deployment | 1643 requests of the load, none failed; 1482 acknowledged Durable Object writes and 161 D1 writes read back, none missing |
+
+The shares are the same in every run: they depend only on the keys and on
+the canary's version id.
+
+Not covered by a test: a canary of a deployment with service bindings or
+containers, WebSockets held across a move of the share (the move uses the
+deployment swap, which `mesh` and the fc.1 lifecycle tests cover for a
+deployment), the Managed Control Plane mode, and GCS and Azure listings.
+The `mesh` check "a2 stops; the socket it relayed closes with 1012 and no
+message is lost" failed in one of six runs on this build and in one of six
+on 0.6.3-fc.5: the last two to eight messages a client sent through a
+relaying node that stopped, none of them acknowledged, were not stored.
+This release does not change that path.
 
 ### 0.6.3-fc.5
 

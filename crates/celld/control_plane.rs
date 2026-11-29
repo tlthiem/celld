@@ -1632,6 +1632,12 @@ pub async fn wait_for_initial_deployment(bucket: &Bucket) -> anyhow::Result<()> 
     }
 }
 
+/// Fork: whether a managed deployment is in the bucket already, so the
+/// caller knows whether `wait_for_initial_deployment` will wait.
+pub async fn initial_deployment_exists(bucket: &Bucket) -> anyhow::Result<bool> {
+    deployment_exists(bucket).await
+}
+
 async fn deployment_exists(bucket: &Bucket) -> anyhow::Result<bool> {
     let objects = bucket
         .list("deploy/")

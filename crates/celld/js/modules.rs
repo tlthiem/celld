@@ -572,6 +572,9 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
     // subclass would make `throw new NonRetryableError(...)` throw a value
     // the retry policy cannot recognize — the step would retry, silently.
     let cf_workflows = spec == "cloudflare:workflows";
+    // Fork: `cloudflare:email` exports a real `EmailMessage`. A proxy in its
+    // place threw at `new EmailMessage(...)`, before any binding saw it.
+    let cf_email = spec == "cloudflare:email";
     let python_host = spec == PYTHON_HOST_SPECIFIER;
     let lazy = LAZY_MODULES.iter().find(|m| m.specs.contains(&spec));
     let eager = eager_module_global(spec);
@@ -581,6 +584,8 @@ fn stub_source(spec: &str, names: &std::collections::BTreeSet<String>) -> String
         "__celld.__cfSockets".to_string()
     } else if cf_workflows {
         "__celld.__cfWorkflows".to_string()
+    } else if cf_email {
+        "__celld.__cfEmail".to_string()
     } else if python_host {
         "__celld.__pythonHost".to_string()
     } else if let Some(m) = lazy {
@@ -920,6 +925,9 @@ fn builtin_source(scope: &mut v8::PinScope, spec: &str) -> Option<String> {
     }
     if spec == "cloudflare:workflows" {
         return Some("__celld.__cfWorkflows".into());
+    }
+    if spec == "cloudflare:email" {
+        return Some("__celld.__cfEmail".into());
     }
     if spec == PYTHON_HOST_SPECIFIER {
         return Some("__celld.__pythonHost".into());

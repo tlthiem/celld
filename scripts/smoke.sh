@@ -2,14 +2,18 @@
 # End-to-end smoke test: run example projects on `celld dev` and check their
 # responses. The public source has no unit tests (see docs/fork.md), so this
 # is the check that the built binary serves Workers, Durable Objects, KV, D1,
-# R2 and WebSockets, that a cell keeps its state across a restart, and that
-# `celld dev` rebuilds after an edit.
+# R2 and WebSockets, that a cell keeps its state across a restart, that
+# `celld dev` rebuilds after an edit, and that a node without a deployment
+# answers on both listeners.
 #
 #   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
 #
 # The first path defaults to target/lab/celld. With a second path, the test
 # also checks an upgrade and a rollback: the previous binary writes state,
 # this binary reads and extends it, and the previous binary reads it again.
+#
+# CELLD_SMOKE_PORT is the port of the node (default 19876). The node
+# without a deployment also listens on the next one.
 #
 # Needs curl and esbuild (on PATH, or CELLD_ESBUILD). The WebSocket check
 # needs Node.js 22 or later and is skipped without it. The self-test makes
@@ -260,6 +264,37 @@ if [ -n "$previous" ]; then
   celld=$current
   echo "ok upgrade and rollback against $("$previous" --version 2>/dev/null | tail -1)"
 fi
+
+# A node that starts before its first deployment answers on both listeners
+# (0.6.3-fc.6): the health path says why it is not healthy, any other path
+# is a 503, and POST /shutdown on the internal listener stops it. The node
+# runs on an empty local store, the way `celld dev` starts its node.
+example=standby
+internal_port=$((port + 1))
+mkdir -p "$work/standby"
+CELLD_INTERNAL_DEV_STORE="$work/standby/store" CELLD_WATCH="$work/standby/watch" \
+  CELLD_NODE=smoke-standby "$celld" --no-control-plane --bucket celld-dev \
+  --listen "127.0.0.1:$port" --internal-listen "127.0.0.1:$internal_port" \
+  >"$work/standby.log" 2>&1 &
+pid=$!
+got=""
+for _ in $(seq 1 120); do
+  got=$(curl -s -m 2 -w ' %{http_code}' "$base/.well-known/celld/health" || true)
+  [ -n "$got" ] && [ "$got" != " 000" ] && break
+  kill -0 "$pid" 2>/dev/null || fail "the node exited before it answered"
+  sleep 0.25
+done
+expect "health without a deployment" '{"ok":false,"reason":"no_deployment"} 503' "$got"
+expect "any other path" "503" "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$base/x")"
+expect "the state header" "no-deployment" \
+  "$(curl -s -m 2 -o /dev/null -w '%header{x-celld-state}' "$base/x")"
+expect "shutdown" '{"ok":true} 200' \
+  "$(curl -s -m 5 -X POST -w ' %{http_code}' "http://127.0.0.1:$internal_port/shutdown")"
+code=0
+wait "$pid" || code=$?
+pid=""
+expect "exit code after shutdown" "0" "$code"
+echo "ok standby"
 
 # Web Crypto, compression, HTMLRewriter, URLPattern, and the outbound HTTP
 # client, against fixed vectors. CELLD_SMOKE_OFFLINE=1 skips outbound TLS.

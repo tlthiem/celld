@@ -463,6 +463,33 @@ pub struct DeployPointer {
     pub version: String,
     pub prefix: String,
     pub rollout: Rollout,
+    /// Fork: the canary of a gradual deployment. Absent means the version
+    /// above serves everything. A celld before 0.6.3-fc.6 ignores the field
+    /// and serves the version above alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<CanaryPointer>,
+}
+
+/// Fork: the second version of a gradual deployment, in the fleet-wide
+/// pointer. It names a deployment of the same script that is already in the
+/// bucket, and the share of requests and of Durable Object instances it gets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CanaryPointer {
+    pub version: String,
+    pub prefix: String,
+    /// 0 to 100, in steps of 0.01.
+    pub percent: f64,
+    /// A request header whose value keeps a client on one version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_header: Option<String>,
+    /// A cookie whose value does the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_cookie: Option<String>,
+    /// When this version became the canary, and when its share last moved.
+    #[serde(default)]
+    pub started_ms: u64,
+    #[serde(default)]
+    pub updated_ms: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

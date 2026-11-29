@@ -487,6 +487,8 @@ pub enum Message {
     /// older one move to it at a safe point, or by force after `max_age_ms`;
     /// cells of an eager class move at once.
     GenerationChanged {
+        /// Fork: the canary of a gradual deployment, when one serves.
+        canary: Option<celld_logic::rollout::Canary>,
         generation: crate::generation::GenerationId,
         max_age_ms: u64,
         eager_classes: Vec<String>,
@@ -599,6 +601,11 @@ pub enum Message {
     },
     Snapshot {
         reply: oneshot::Sender<(String, Vec<celld_logic::DrainPin>, SwapCensus)>,
+    },
+    /// Fork: a read of the core's cell table for the introspection routes.
+    Introspect {
+        query: IntrospectQuery,
+        reply: oneshot::Sender<IntrospectAnswer>,
     },
     Health {
         reply: oneshot::Sender<bool>,
@@ -742,9 +749,20 @@ pub struct WorkerRouted {
 #[derive(Clone, Default)]
 pub struct ConnectionWorkerRequests(
     Arc<std::sync::Mutex<Vec<Arc<crate::runtime::RequestCancellationLifetime>>>>,
+    /// Fork: the address the connection came from, for the sticky key of a
+    /// gradual deployment.
+    Option<std::net::IpAddr>,
 );
 
 impl ConnectionWorkerRequests {
+    pub fn from_remote(remote: Option<std::net::IpAddr>) -> Self {
+        Self(Default::default(), remote)
+    }
+
+    pub fn remote(&self) -> Option<std::net::IpAddr> {
+        self.1
+    }
+
     pub fn register(&self, cancellation: Arc<crate::runtime::RequestCancellationLifetime>) {
         self.0.lock().unwrap().push(cancellation);
     }
@@ -1307,6 +1325,30 @@ pub enum ActorInput {
 /// the limit. The value keeps the large git-pack ingress use case supported.
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1 << 30;
 
+/// Fork: what the introspection routes ask the core.
+pub enum IntrospectQuery {
+    /// Owned and resident cells by class.
+    Classes,
+    /// One cell, if this node has seen it.
+    Cell(String),
+    /// Resident cells by the application generation they run on.
+    Generations,
+    /// The cells of a class this node holds, in scope order.
+    Held {
+        class: String,
+        after: Option<String>,
+        limit: usize,
+    },
+}
+
+/// Fork: the core's answer to an [`IntrospectQuery`].
+pub enum IntrospectAnswer {
+    Classes(BTreeMap<String, celld_logic::ClassCensus>),
+    /// Generation id to resident cells, and the cells moving right now.
+    Generations(BTreeMap<u64, usize>, usize),
+    Cells(Vec<celld_logic::CellView>),
+}
+
 /// The generation census `/state` reports beside the serving deployment.
 pub struct SwapCensus {
     /// Resident cells moving to the current generation right now.
@@ -1612,6 +1654,22 @@ impl AppHandle {
             .runtime
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("Worker runtime unavailable"))?;
+        let generation = runtime.generation();
+        self.fetch_worker_on(generation, url, method, body, headers, connection)
+            .await
+    }
+
+    /// Fork: the same on the generation the caller chose for the request:
+    /// the current one, or the canary of a gradual deployment.
+    pub async fn fetch_worker_on(
+        &self,
+        generation: Arc<crate::generation::Generation>,
+        url: String,
+        method: String,
+        body: crate::js::RequestBody,
+        headers: Vec<(String, String)>,
+        connection: ConnectionWorkerRequests,
+    ) -> anyhow::Result<HttpResponse> {
         // Admission happens in the runtime, against the pool that actually
         // holds the requests. It used to be duplicated here against an empty
         // `PoolLoad` — a snapshot with no isolates and no affiliations, which
@@ -1625,7 +1683,14 @@ impl AppHandle {
         // round-trip is paid for nothing — on top of the DO call's own routing.
         // A DO call reaches its owning cell (with fencing and the output gate) on
         // the host path, so one routing round-trip per request, never two.
-        let fetching = runtime.fetch_worker_pool(url, method, body, headers, cancellation.clone());
+        let fetching = RuntimeManager::fetch_worker_on(
+            generation,
+            url,
+            method,
+            body,
+            headers,
+            cancellation.clone(),
+        );
         let mut abort = IngressAbortGuard::new(cancellation, connection);
         let result = fetching.await;
         abort.disarm();
@@ -1866,6 +1931,13 @@ impl AppHandle {
         }
     }
 
+    /// Fork: ask the core about its cells. `None` when the core stopped.
+    pub async fn introspect(&self, query: IntrospectQuery) -> Option<IntrospectAnswer> {
+        let (reply, receive) = oneshot::channel();
+        self.tx.send(Message::Introspect { query, reply }).ok()?;
+        receive.await.ok()
+    }
+
     pub async fn snapshot(&self) -> String {
         let (reply, receive) = oneshot::channel();
         if self.tx.send(Message::Snapshot { reply }).is_err() {
@@ -1896,6 +1968,16 @@ impl AppHandle {
                 "version": generation.version(),
                 "prefix": generation.prefix(),
                 "generation": generation.id(),
+                // Fork: the canary of a gradual deployment this node serves
+                // beside the version above, with its share in percent.
+                "canary": runtime.canary().map(|canary| {
+                    serde_json::json!({
+                        "version": canary.generation.version(),
+                        "generation": canary.generation.id(),
+                        "percent": canary.pointer.percent,
+                        "isolates": canary.generation.isolate_census(),
+                    })
+                }),
                 "draining": runtime
                     .draining_generations()
                     .into_iter()
@@ -2973,6 +3055,7 @@ impl Actor {
             Message::Rebalance { .. } if self.preserving => {}
             Message::Rebalance { cells } => self.drive(Event::Rebalance { cells }, out),
             Message::GenerationChanged {
+                canary,
                 generation,
                 max_age_ms,
                 eager_classes,
@@ -2982,6 +3065,7 @@ impl Actor {
                     now_mono_ms: crate::asyncrt::mono_ms(),
                     max_age_ms,
                     eager_classes,
+                    canary,
                 },
                 out,
             ),
@@ -3218,6 +3302,34 @@ impl Actor {
                     generations,
                 };
                 let _ = reply.send((self.state_json(), self.state.drain_pins(), census));
+            }
+            Message::Introspect { query, reply } => {
+                let answer = match query {
+                    IntrospectQuery::Classes => {
+                        IntrospectAnswer::Classes(self.state.class_census())
+                    }
+                    IntrospectQuery::Generations => {
+                        let mut counts = BTreeMap::new();
+                        for cell in self.state.residents() {
+                            let generation = self.state.cell_generation(&cell).unwrap_or(0);
+                            *counts.entry(generation).or_insert(0) += 1;
+                        }
+                        IntrospectAnswer::Generations(counts, self.state.swapping())
+                    }
+                    IntrospectQuery::Cell(cell) => {
+                        IntrospectAnswer::Cells(self.state.cell_view(&cell).into_iter().collect())
+                    }
+                    IntrospectQuery::Held {
+                        class,
+                        after,
+                        limit,
+                    } => IntrospectAnswer::Cells(self.state.held_cells(
+                        &class,
+                        after.as_deref(),
+                        limit,
+                    )),
+                };
+                let _ = reply.send(answer);
             }
             Message::Health { reply } => {
                 let _ = reply.send(self.state.ready_to_serve());

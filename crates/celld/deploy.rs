@@ -201,6 +201,9 @@ pub struct Options {
     pub region: Option<String>,
     pub dry_run: bool,
     pub json: bool,
+    /// Fork: deploy as the canary of a gradual deployment, with this share
+    /// in percent, instead of replacing the version that serves.
+    pub canary: Option<f64>,
     /// Worker variables that override the `vars` of the config. `celld dev`
     /// reads them from `.dev.vars` or the dotenv files; `celld deploy`
     /// supplies none, so a local credential cannot reach a fleet.
@@ -234,7 +237,7 @@ pub fn print_help() {
 USAGE:\n  celld deploy [PROJECT] --bucket [s3://|gs://|az://]NAME[/PREFIX] [OPTIONS]\n\n\
 PROJECT is a directory or a Wrangler config; it defaults to the working\n\
 directory, where celld looks for wrangler.jsonc or wrangler.json.\n\n\
-OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLD_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; celld then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
+OPTIONS:\n  --config PATH          Same as passing PROJECT positionally\n  --bucket [s3://|gs://|az://]NAME[/PREFIX]\n                         Fleet bucket and prefix; defaults to CELLD_BUCKET.\n                         gs:// selects a Google Cloud Storage bucket, az://\n                         an Azure Blob Storage container with its account in\n                         AZURE_STORAGE_ACCOUNT_NAME; celld then rejects\n                         --endpoint and ignores --region\n  --endpoint URL         S3-compatible endpoint; defaults to S3_ENDPOINT\n  --region REGION        Storage region; defaults to AWS_REGION\n  --dry-run              Bundle and print the version without writing\n  --canary PERCENT       Gradual deployment: upload this version as the canary\n                         beside the version that serves, with PERCENT of the\n                         requests and Durable Object instances. 0 uploads it\n                         for requests that name it (x-celld-version). Move it\n                         with `celld deployment canary|promote|abort`\n  --json                 Print the deployment as one JSON object\n  -h, --help             Show this help\n\n\
 Credentials come from the standard AWS credential chain, from Google\n\
 Application Default Credentials for a gs:// bucket, or from an Azure storage\n\
 account key, managed identity, or workload identity for an az:// bucket.\n\n\
@@ -262,6 +265,7 @@ pub fn options_from_arguments(
         dry_run: false,
         local_images: false,
         json: false,
+        canary: None,
         vars: VarOverrides::None,
     };
     let mut arguments = arguments.into_iter();
@@ -270,6 +274,20 @@ pub fn options_from_arguments(
             "--help" | "-h" => return Ok(None),
             "--dry-run" => options.dry_run = true,
             "--json" => options.json = true,
+            "--canary" => {
+                let raw = arguments.next().context("--canary requires a percentage")?;
+                let percent = raw
+                    .trim_end_matches('%')
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|percent| {
+                        celld_logic::rollout::threshold_of_percent(*percent).is_some()
+                    })
+                    .with_context(|| {
+                        format!("--canary takes a percentage from 0 through 100, got {raw:?}")
+                    })?;
+                options.canary = Some(percent);
+            }
             "--config" => {
                 options.config = Some(PathBuf::from(
                     arguments.next().context("--config requires a value")?,
@@ -883,7 +901,75 @@ pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
     // A competing consumer is a deploy refusal, so it must not leave a new
     // version in the bucket that an operator can mistake for a published one.
     let queue_attachments = prepare_queue_attachments(bucket, &built.manifest).await?;
+    upload(bucket, built).await?;
 
+    // An attachment names this exact immutable prefix. Publish it only after
+    // the prefix is complete, so a node can never resolve a consumer to a
+    // half-uploaded deployment. The named and fleet pointers can move later
+    // without tearing this queue-to-consumer relationship.
+    publish_queue_attachments(bucket, &built.manifest, &built.prefix, queue_attachments).await?;
+
+    let pointer = DeployPointer {
+        script_name: Some(built.script_name.clone()),
+        version: built.version.clone(),
+        prefix: built.prefix.clone(),
+        rollout: Rollout { percent: 100 },
+        canary: None,
+    };
+    let encoded = serde_json::to_vec_pretty(&pointer)?;
+    // The named pointer resolves service-binding components; the fleet-wide
+    // one is the sole application selector, so it moves last. A concurrent
+    // deploy must produce a loser, not a lost write.
+    put_pointer(
+        bucket,
+        &format!("deploy/{}/current.json", built.script_name),
+        encoded.clone(),
+    )
+    .await?;
+    put_pointer(bucket, "deploy/current.json", encoded).await?;
+    Ok(())
+}
+
+/// Fork: upload a deployment and make it the canary of a gradual
+/// deployment at `percent`, beside the version that serves now.
+///
+/// The stable version, its named pointer and the queue consumer attachments
+/// stay as they are: a promotion moves them (`rollout::promote`). At 0% the
+/// version is in the bucket and built on every node, and serves only the
+/// requests that name it.
+pub async fn write_canary(
+    bucket: &Bucket,
+    built: &Built,
+    percent: f64,
+    now_ms: u64,
+) -> anyhow::Result<DeployPointer> {
+    anyhow::ensure!(
+        celld_logic::rollout::threshold_of_percent(percent).is_some(),
+        "--canary takes a percentage from 0 through 100"
+    );
+    let current = crate::rollout::pointer(bucket).await?;
+    anyhow::ensure!(
+        current.script_name.as_deref() == Some(built.script_name.as_str()),
+        "the fleet serves script {:?}; a canary is another version of that script, not {:?}",
+        current.script_name.as_deref().unwrap_or(""),
+        built.script_name
+    );
+    upload(bucket, built).await?;
+    crate::rollout::set_canary(
+        bucket,
+        crate::rollout::CanaryRequest {
+            version: Some(built.version.clone()),
+            percent,
+            ..Default::default()
+        },
+        now_ms,
+    )
+    .await
+}
+
+/// The immutable objects of a deployment: images, asset bodies, modules,
+/// the asset index and the manifest. No pointer moves.
+async fn upload(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
     // Images are fleet-wide and content-addressed like asset bodies, and
     // they are what a node loads before a container class can start.
     if built.upload_images {
@@ -920,30 +1006,6 @@ pub async fn write(bucket: &Bucket, built: &Built) -> anyhow::Result<()> {
             serde_json::to_vec_pretty(&built.manifest)?,
         )
         .await?;
-
-    // An attachment names this exact immutable prefix. Publish it only after
-    // the prefix is complete, so a node can never resolve a consumer to a
-    // half-uploaded deployment. The named and fleet pointers can move later
-    // without tearing this queue-to-consumer relationship.
-    publish_queue_attachments(bucket, &built.manifest, &built.prefix, queue_attachments).await?;
-
-    let pointer = DeployPointer {
-        script_name: Some(built.script_name.clone()),
-        version: built.version.clone(),
-        prefix: built.prefix.clone(),
-        rollout: Rollout { percent: 100 },
-    };
-    let encoded = serde_json::to_vec_pretty(&pointer)?;
-    // The named pointer resolves service-binding components; the fleet-wide
-    // one is the sole application selector, so it moves last. A concurrent
-    // deploy must produce a loser, not a lost write.
-    put_pointer(
-        bucket,
-        &format!("deploy/{}/current.json", built.script_name),
-        encoded.clone(),
-    )
-    .await?;
-    put_pointer(bucket, "deploy/current.json", encoded).await?;
     Ok(())
 }
 
@@ -1107,7 +1169,7 @@ async fn ensure_asset_blob(bucket: &Bucket, sha256: &str, body: &[u8]) -> anyhow
 
 /// Compare-and-swap on a pointer: create it if absent, otherwise replace
 /// exactly the value we read.
-async fn put_pointer(bucket: &Bucket, key: &str, body: Vec<u8>) -> anyhow::Result<()> {
+pub(crate) async fn put_pointer(bucket: &Bucket, key: &str, body: Vec<u8>) -> anyhow::Result<()> {
     let etag = bucket.head(key).await.ok().flatten().map(|(_, etag)| etag);
     match bucket.put_cas(key, body, etag.as_deref()).await {
         Ok(Some(_)) => Ok(()),

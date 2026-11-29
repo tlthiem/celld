@@ -65,7 +65,12 @@ After downtime, celld runs one missed occurrence and skips the rest. Read the
 interval from `controller.scheduledTime` to catch up in application code.
 
 The node that owns the reserved cell runs the occurrence, and that node can
-change. A `triggers.crons` entry in a service-binding target never runs, and
+change. `GET /introspect/cron` on a node's internal listener reports each
+trigger with its next run, its last run (time, outcome, duration, node)
+and the last 50 runs. A signed `POST /introspect/cron/trigger?write=1` with
+`{"cron": "<expression>"}` runs one trigger's handler now, with the
+current time as `scheduledTime`; it does not move the schedule, and a
+failure is not retried. A `triggers.crons` entry in a service-binding target never runs, and
 celld logs a warning when it loads such a target.
 
 ## Differences from Cloudflare

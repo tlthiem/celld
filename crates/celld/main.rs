@@ -877,11 +877,150 @@ fn spawn_cron_arm(app: AppHandle) {
     });
 }
 
+/// Fork: what the pointer watcher remembers about the canary between two
+/// looks at the pointer.
+#[derive(Default)]
+struct CanaryMemo {
+    /// The canary that did not build, so a broken bundle is not compiled
+    /// again at every poll.
+    failed: Option<(String, String)>,
+    /// Whether the core was told about the canary this node booted with.
+    announced: bool,
+}
+
+/// Fork: build the canary of a gradual deployment into a generation. The
+/// same two calls as for the stable version, on the canary's graph.
+async fn build_canary(
+    runtime: &RuntimeManager,
+    bucket: &Bucket,
+    node: &str,
+    region: &str,
+    script: &str,
+    canary: &celld::protocol::CanaryPointer,
+) -> Result<Generation, String> {
+    let graph = DeploymentGraph::load_canary(bucket, node.to_string(), script, canary)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    let id = runtime.next_generation_id();
+    let options = GenerationOptions {
+        node: node.to_string(),
+        region: region.to_string(),
+    };
+    let generation = tokio::task::spawn_blocking(move || Generation::build(id, graph, options))
+        .await
+        .map_err(|error| format!("generation build panicked: {error}"))?
+        .map_err(|error| format!("{error:#}"))?;
+    // A node holds one container specification for a class, and it is the
+    // stable version's.
+    let stable = runtime.generation();
+    if generation.containers() != stable.containers() {
+        return Err(
+            "the canary changes `containers`; a gradual deployment cannot split container \
+             classes, so deploy this version at 100%"
+                .to_string(),
+        );
+    }
+    Ok(generation)
+}
+
+/// Fork: tell the core which generations serve, so it moves each resident
+/// cell to the one it belongs on.
+fn announce_generations(app: &AppHandle, runtime: &RuntimeManager) {
+    let current = runtime.generation();
+    let canary = runtime.canary();
+    let mut eager_classes = current.reserved_classes();
+    if let Some(canary) = &canary {
+        for class in canary.generation.reserved_classes() {
+            if !eager_classes.contains(&class) {
+                eager_classes.push(class);
+            }
+        }
+    }
+    let _ = app.tx.send(Message::GenerationChanged {
+        generation: current.id(),
+        max_age_ms: celld::generation::max_age().as_millis() as u64,
+        eager_classes,
+        canary: canary.map(|canary| celld_logic::rollout::Canary {
+            generation: canary.generation.id(),
+            split: (*canary.split).clone(),
+        }),
+    });
+}
+
+/// Fork: make the canary this node serves the one the pointer names.
+/// Returns whether anything changed.
+async fn reconcile_canary(
+    runtime: &RuntimeManager,
+    bucket: &Bucket,
+    node: &str,
+    region: &str,
+    pointer: &DeployPointer,
+    force: bool,
+    memo: &mut CanaryMemo,
+) -> bool {
+    let serving = runtime.canary();
+    let Some(want) = &pointer.canary else {
+        memo.failed = None;
+        celld::rollout::set_failure(None);
+        return runtime.clear_canary().is_some();
+    };
+    if let Some(have) = &serving {
+        if !force
+            && have.generation.version() == want.version
+            && have.generation.prefix() == want.prefix
+        {
+            if *have.pointer == *want {
+                return false;
+            }
+            runtime.update_canary(want.clone());
+            return true;
+        }
+    }
+    let identity = (want.version.clone(), want.prefix.clone());
+    if !force && memo.failed.as_ref() == Some(&identity) {
+        // Still the canary that did not build. One it replaced is not the
+        // pointer's canary either, so it does not stay.
+        return runtime.clear_canary().is_some();
+    }
+    let script = pointer
+        .script_name
+        .clone()
+        .unwrap_or_else(|| runtime.generation().script_name().to_string());
+    match build_canary(runtime, bucket, node, region, &script, want).await {
+        Ok(generation) => {
+            memo.failed = None;
+            celld::rollout::set_failure(None);
+            runtime.set_canary(generation, want.clone());
+            true
+        }
+        Err(error) => {
+            tracing::error!(
+                event = "deployment_canary_failed",
+                version = %want.version,
+                prefix = %want.prefix,
+                %error,
+                "the canary did not build; the stable version serves its share on this node"
+            );
+            celld::rollout::set_failure(Some(celld::rollout::CanaryFailure {
+                version: want.version.clone(),
+                prefix: want.prefix.clone(),
+                error,
+            }));
+            memo.failed = Some(identity);
+            runtime.clear_canary().is_some()
+        }
+    }
+}
+
 /// Adopt the deployment `pointer` names.
 ///
 /// The same two calls boot makes -- `DeploymentGraph::load` and
 /// `Generation::build` -- then the flip and the cron arm. A build that fails
 /// leaves the current generation serving; nothing has changed until `adopt`.
+///
+/// Fork: the pointer can also name a canary. The stable version is settled
+/// first, then the canary, then the core hears of both. A promoted canary is
+/// not rebuilt: its generation becomes the current one.
 async fn adopt_deployment(
     app: &AppHandle,
     bucket: &Bucket,
@@ -889,6 +1028,7 @@ async fn adopt_deployment(
     region: &str,
     pointer: DeployPointer,
     force: bool,
+    memo: &mut CanaryMemo,
 ) -> ReloadOutcome {
     let Some(runtime) = app.runtime.as_ref() else {
         return ReloadOutcome::Failed {
@@ -898,48 +1038,68 @@ async fn adopt_deployment(
         };
     };
     let current = runtime.generation();
-    if !force && pointer.version == current.version() && pointer.prefix == current.prefix() {
-        return ReloadOutcome::Unchanged {
-            generation: current.id(),
-            version: current.version().to_string(),
-        };
-    }
     let failed = |error: String| ReloadOutcome::Failed {
         version: pointer.version.clone(),
         prefix: pointer.prefix.clone(),
         error,
     };
-    let graph = match DeploymentGraph::load(bucket, node.to_string()).await {
-        Ok(graph) => graph,
-        Err(error) => return failed(format!("{error:#}")),
-    };
-    let id = runtime.next_generation_id();
-    let options = GenerationOptions {
-        node: node.to_string(),
-        region: region.to_string(),
-    };
-    // Building compiles every script, so it runs on a blocking thread.
-    let built = tokio::task::spawn_blocking(move || Generation::build(id, graph, options)).await;
-    let generation = match built {
-        Ok(Ok(generation)) => generation,
-        Ok(Err(error)) => return failed(format!("{error:#}")),
-        Err(error) => return failed(format!("generation build panicked: {error}")),
-    };
-    let adopted = runtime.adopt(generation);
-    // Tell the core, so resident cells move to the new generation at their
-    // safe points. The reserved cells move at once, ahead of the cron arm
-    // below, which must reach a cron cell already running the new schedule.
-    let _ = app.tx.send(Message::GenerationChanged {
-        generation: adopted.id(),
-        max_age_ms: celld::generation::max_age().as_millis() as u64,
-        eager_classes: adopted.reserved_classes(),
-    });
-    spawn_cron_arm(app.clone());
-    ReloadOutcome::Adopted {
-        generation: adopted.id(),
-        version: adopted.version().to_string(),
-        prefix: adopted.prefix().to_string(),
+    let promoted = !force
+        && runtime.canary().is_some_and(|canary| {
+            canary.generation.version() == pointer.version
+                && canary.generation.prefix() == pointer.prefix
+        });
+    let outcome =
+        if !force && pointer.version == current.version() && pointer.prefix == current.prefix() {
+            ReloadOutcome::Unchanged {
+                generation: current.id(),
+                version: current.version().to_string(),
+            }
+        } else if let Some(adopted) = promoted.then(|| runtime.promote_canary()).flatten() {
+            ReloadOutcome::Adopted {
+                generation: adopted.id(),
+                version: adopted.version().to_string(),
+                prefix: adopted.prefix().to_string(),
+            }
+        } else {
+            let graph = match DeploymentGraph::load(bucket, node.to_string()).await {
+                Ok(graph) => graph,
+                Err(error) => return failed(format!("{error:#}")),
+            };
+            let id = runtime.next_generation_id();
+            let options = GenerationOptions {
+                node: node.to_string(),
+                region: region.to_string(),
+            };
+            // Building compiles every script, so it runs on a blocking thread.
+            let built =
+                tokio::task::spawn_blocking(move || Generation::build(id, graph, options)).await;
+            let generation = match built {
+                Ok(Ok(generation)) => generation,
+                Ok(Err(error)) => return failed(format!("{error:#}")),
+                Err(error) => return failed(format!("generation build panicked: {error}")),
+            };
+            let adopted = runtime.adopt(generation);
+            ReloadOutcome::Adopted {
+                generation: adopted.id(),
+                version: adopted.version().to_string(),
+                prefix: adopted.prefix().to_string(),
+            }
+        };
+    let adopted = matches!(outcome, ReloadOutcome::Adopted { .. });
+    let canary_changed =
+        reconcile_canary(runtime, bucket, node, region, &pointer, force, memo).await;
+    if adopted || canary_changed || (!memo.announced && runtime.canary().is_some()) {
+        // Tell the core, so resident cells move to the generation they
+        // belong on at their safe points. The reserved cells move at once,
+        // ahead of the cron arm below, which must reach a cron cell already
+        // running the new schedule.
+        announce_generations(app, runtime);
+        memo.announced = true;
     }
+    if adopted {
+        spawn_cron_arm(app.clone());
+    }
+    outcome
 }
 
 /// The pointer watcher: the node's one reader of `deploy/current.json`
@@ -963,6 +1123,7 @@ fn start_pointer_watcher(
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut failed: Option<ReloadOutcome> = None;
+        let mut canary = CanaryMemo::default();
         loop {
             let request = celld::asyncrt::select! {
                 _ = tick.tick() => ReloadRequest { force: false, reply: None },
@@ -989,9 +1150,19 @@ fn start_pointer_watcher(
                     {
                         failed.clone().expect("matched above")
                     }
+                    // Fork: a pointer whose stable version failed can still
+                    // carry news of the canary, which is not looked at then.
                     _ => {
-                        adopt_deployment(&app, &bucket, &node, &region, pointer, request.force)
-                            .await
+                        adopt_deployment(
+                            &app,
+                            &bucket,
+                            &node,
+                            &region,
+                            pointer,
+                            request.force,
+                            &mut canary,
+                        )
+                        .await
                     }
                 },
             };
@@ -1128,12 +1299,12 @@ async fn internal_log_level(request: Request<Incoming>) -> HttpReply {
     log_level_response()
 }
 
-async fn internal_reload(app: AppHandle) -> HttpReply {
+async fn internal_reload(app: AppHandle, force: bool) -> HttpReply {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let sent = app
         .reload
         .send(ReloadRequest {
-            force: true,
+            force,
             reply: Some(reply),
         })
         .is_ok();
@@ -1188,6 +1359,22 @@ async fn internal_reload(app: AppHandle) -> HttpReply {
             }),
         ),
     };
+    // Fork: the canary this node serves after the reload, and one it could
+    // not build.
+    let mut body = body;
+    if let Some(runtime) = &app.runtime {
+        body["canary"] = match runtime.canary() {
+            Some(canary) => serde_json::json!({
+                "version": canary.generation.version(),
+                "generation": canary.generation.id(),
+                "percent": canary.pointer.percent,
+            }),
+            None => serde_json::Value::Null,
+        };
+        if let Some(failure) = celld::rollout::failure() {
+            body["canaryError"] = serde_json::json!(failure);
+        }
+    }
     response(status, body.to_string())
 }
 
@@ -2581,12 +2768,32 @@ async fn handle_ingress(
     app: AppHandle,
     connection: ConnectionWorkerRequests,
 ) -> HttpReply {
+    // One snapshot for the asset decision and the Worker it may fall into,
+    // so a deployment adopted mid-request cannot serve the new generation's
+    // index with the old generation's Worker.
+    //
+    // Fork: the snapshot is the version of this request. During a gradual
+    // deployment that is the canary for its share of the requests, and the
+    // request's assets and Worker both come from it.
+    let started = Instant::now();
+    let Some(runtime) = app.runtime.clone() else {
+        return response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}");
+    };
+    let (generation, split) =
+        deployment::generation_for(&runtime, request.headers(), connection.remote());
+    let mut reply = serve_ingress(request, app, connection, generation.clone()).await;
+    deployment::account(&generation, split, started, &mut reply);
+    reply
+}
+
+async fn serve_ingress(
+    request: Request<Incoming>,
+    app: AppHandle,
+    connection: ConnectionWorkerRequests,
+    generation: Arc<Generation>,
+) -> HttpReply {
     if matches!(*request.method(), hyper::Method::GET | hyper::Method::HEAD) {
-        // One snapshot for the asset decision and the Worker it may fall
-        // into, so a deployment adopted mid-request cannot serve the new
-        // generation's index with the old generation's Worker.
-        let generation = app.runtime.as_ref().map(|runtime| runtime.generation());
-        if let Some(resolver) = generation.as_deref().and_then(Generation::ingress_assets) {
+        if let Some(resolver) = generation.ingress_assets() {
             let path = request.uri().path();
             if !resolver.should_run_worker_first(path) {
                 let head = request.method() == hyper::Method::HEAD;
@@ -2623,7 +2830,7 @@ async fn handle_ingress(
     };
     let preserve_representation_length = method.eq_ignore_ascii_case("HEAD");
     match app
-        .fetch_worker(url, method, body, headers, connection)
+        .fetch_worker_on(generation, url, method, body, headers, connection)
         .await
     {
         Ok(worker_response) => {
@@ -3147,7 +3354,7 @@ async fn handle_public(
         && app.runtime.is_some()
         && fastwebsockets::upgrade::is_upgrade_request(&request)
     {
-        return Ok(handle_websocket(request, app).await);
+        return Ok(handle_websocket(request, app, connection.remote()).await);
     }
     let mut result = match path.as_str() {
         "/.well-known/celld/health"
@@ -3270,10 +3477,27 @@ async fn handle_internal(
         "/peer/handoff" => internal_handoff(request, app).await,
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
+        // Fork: cron triggers, queues, workflows and Durable Objects.
+        _ if path == "/introspect" || path.starts_with("/introspect/") => {
+            introspect::handle(request, app, &path).await
+        }
+        // Fork: the split of a gradual deployment and the moves on it.
+        _ if path == "/deployment" || path.starts_with("/deployment/") => {
+            deployment::handle(request, app, &path).await
+        }
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
-        "/reload" => internal_reload(app).await,
+        // Fork: `soft=1` looks at the pointer without the forced rebuild:
+        // the node follows a step of a gradual deployment at once, and
+        // what did not change keeps its isolates.
+        "/reload" => {
+            let soft = request
+                .uri()
+                .query()
+                .is_some_and(|query| query.split('&').any(|part| part == "soft=1"));
+            internal_reload(app, !soft).await
+        }
         "/rebalance/pause" | "/rebalance/resume" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -3360,6 +3584,18 @@ async fn handle_internal(
                     format!(
                         "{{\"error\":\"{class} is a runtime class and is not reachable over /do/; {hint}\"}}"
                     ),
+                ));
+            }
+            // Fork: the cron cell runs the `scheduled` handler on request
+            // since it has a trigger operation, so it left this route too.
+            // The node arms it itself; an operator uses `/introspect/cron`.
+            if cell
+                .split_once(':')
+                .is_some_and(|(class, _)| class == celld_logic::cron::RESERVED_CLASS)
+            {
+                return Ok(response(
+                    StatusCode::FORBIDDEN,
+                    "{\"error\":\"the cron schedule is not reachable over /do/; use /introspect/cron\"}",
                 ));
             }
             let (url, method, body, headers) = match ingress_payload(
@@ -3674,7 +3910,8 @@ async fn serve_http_io<I>(
 ) where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let connection_requests = ConnectionWorkerRequests::default();
+    let connection_requests =
+        ConnectionWorkerRequests::from_remote(peer.map(|address| address.ip()));
     let service_requests = connection_requests.clone();
     let service_gate = gate.clone();
     let service = service_fn(move |request| {
@@ -3820,8 +4057,17 @@ async fn recover_with_follower_listener(
 }
 #[path = "main/cli.rs"]
 mod cli;
+// Fork: gradual deployments: the version of a request, `/deployment`.
+#[path = "main/deployment.rs"]
+mod deployment;
+// Fork: the `/introspect/` routes.
+#[path = "main/introspect.rs"]
+mod introspect;
 #[path = "main/peer_listener.rs"]
 mod peer_listener;
+// Fork: the answers of a node that waits for its first deployment.
+#[path = "main/standby.rs"]
+mod standby;
 use cli::{action_from_process, print_help, Action};
 
 #[cfg(all(test, celld_internal_tests))]
@@ -3997,6 +4243,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     celld::memory::tune_allocator();
     let mut settings = match action {
         Action::Deploy(arguments) => return fleet::run_deploy(arguments).await,
+        Action::Deployment(arguments) => return celld::rollout::run_cli(arguments).await,
         Action::Dev(arguments) => return celld::dev::run(arguments).await,
         Action::Cell(arguments) => return celld::cell_cli::run(arguments).await,
         Action::D1(arguments) => return celld::d1_cli::run(arguments).await,
@@ -4309,15 +4556,37 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // cell needs. Test both contracts here before the node serves.
             fleet::probe_storage_before_serving(&client, settings.control_plane).await?;
             let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
+            // Fork: both listeners are bound by now. A node that finds no
+            // deployment answers on them while it waits for the first one,
+            // instead of leaving every connection in the listen queue
+            // (`main/standby.rs`). A node that finds one does not: the
+            // connections that arrive while it starts wait in the queue for
+            // the deployment they are meant for, as before.
             if settings.control_plane {
-                celld::control_plane::wait_for_initial_deployment(&client).await?;
+                if celld::control_plane::initial_deployment_exists(&client).await? {
+                    celld::control_plane::wait_for_initial_deployment(&client).await?;
+                } else {
+                    standby::serve_until(
+                        &listener,
+                        &internal_listener,
+                        celld::control_plane::wait_for_initial_deployment(&client),
+                    )
+                    .await?;
+                }
                 deploy_agent = Some(client.clone());
+            } else if fleet::deployment_pointer_exists(&client).await? {
+                fleet::wait_for_deployment_pointer(&client).await?;
             } else {
                 // A self-hosted node can start before its first `celld
                 // deploy`; wait for the pointer instead of exiting, or
                 // systemd restarts the node in a loop until a deployment
                 // exists. Managed mode already waited above.
-                fleet::wait_for_deployment_pointer(&client).await?;
+                standby::serve_until(
+                    &listener,
+                    &internal_listener,
+                    fleet::wait_for_deployment_pointer(&client),
+                )
+                .await?;
             }
             let peer_key = peer_auth::load_or_create(&client).await?;
             let graph = DeploymentGraph::load(&client, node.clone()).await?;
@@ -4364,6 +4633,32 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
                     bucket: Some(client.clone()),
                 },
             )?;
+            // Fork: a node that starts during a gradual deployment builds
+            // the canary before it serves, so its first request and its
+            // first cell already land on the version the fleet agreed on. A
+            // canary that does not build leaves the stable version serving,
+            // and the pointer watcher reports it.
+            if let Ok(pointer) = fleet::read_current_pointer(&client).await {
+                if let Some(canary) = &pointer.canary {
+                    let script = pointer
+                        .script_name
+                        .clone()
+                        .unwrap_or_else(|| runtime.generation().script_name().to_string());
+                    match build_canary(&runtime, &client, &node, &settings.region, &script, canary)
+                        .await
+                    {
+                        Ok(generation) => {
+                            runtime.set_canary(generation, canary.clone());
+                        }
+                        Err(error) => tracing::error!(
+                            event = "deployment_canary_failed",
+                            version = %canary.version,
+                            %error,
+                            "the canary did not build at startup"
+                        ),
+                    }
+                }
+            }
             let deploy_bucket = Some(client.clone());
             let bucket_ownership = Arc::new(
                 BucketOwnership::new(
@@ -5319,6 +5614,11 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // a cron change travels with the deployment that carries it.
     spawn_cron_arm(app.clone());
     if let Some(bucket) = deploy_bucket {
+        celld::introspect::install_bucket(bucket.clone());
+        // Fork: look at the pointer once now, not one poll interval from
+        // now: it may have moved while this node started, and the core has
+        // not heard of a canary the node booted with.
+        celld::generation::nudge(&reload_tx);
         start_pointer_watcher(
             app.clone(),
             bucket,

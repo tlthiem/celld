@@ -249,6 +249,7 @@ impl Sim {
             now_mono_ms: self.now,
             max_age_ms,
             eager_classes: Vec::new(),
+            canary: None,
         });
     }
 

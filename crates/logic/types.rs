@@ -864,11 +864,17 @@ pub enum Event {
     /// `max_age_ms` has passed since this event. A resident cell whose class
     /// is in `eager_classes` — the engine's reserved classes, which hold no
     /// application state worth waiting for — is forced at once.
+    ///
+    /// Fork: `canary` is the second generation of a gradual deployment. A
+    /// cell its split assigns to the canary moves to that generation, and
+    /// back when the share shrinks or the canary ends. The event is sent
+    /// again, with the same `generation`, whenever the canary changes.
     GenerationChanged {
         generation: u64,
         now_mono_ms: u64,
         max_age_ms: u64,
         eager_classes: Vec<String>,
+        canary: Option<crate::rollout::Canary>,
     },
     Published {
         op: OpId,
@@ -1355,4 +1361,35 @@ pub enum StopCause {
     /// replication release. The stop reaches the shell as `Cleaning`, and the
     /// core answers the stop with `StartRuntime` instead of a terminal phase.
     Swap,
+}
+
+/// Fork: what a node knows about one cell it holds, as the introspection
+/// routes report it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellView {
+    pub id: CellId,
+    /// The reported phase name, as in `/state`.
+    pub phase: &'static str,
+    /// The epoch this node holds the cell at, if it owns it.
+    pub epoch: Option<Epoch>,
+    /// The application generation the cell's runtime started on. Zero when
+    /// it has none.
+    pub generation: u64,
+    /// The alarm this node has armed or is firing for the cell.
+    pub alarm_at_ms: Option<i64>,
+    /// How long ago the cell last did something, on the monotonic clock.
+    pub idle_ms: u64,
+    pub websockets: usize,
+    pub active_requests: usize,
+    /// Requests this process routed to the cell.
+    pub local_requests: u64,
+}
+
+/// Fork: the cells of one class on this node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClassCensus {
+    /// Cells this node owns, dormant ones included.
+    pub owned: usize,
+    /// Cells in memory.
+    pub resident: usize,
 }

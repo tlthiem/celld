@@ -90,7 +90,10 @@ Only the binding types in the [services table](#services) are available.
 
 ### [Handlers](https://developers.cloudflare.com/workers/runtime-apis/handlers/)
 
-The `tail` and `email` handlers are unavailable.
+The `tail` and `email` handlers are unavailable. `cloudflare:email` exports
+`EmailMessage` (`new EmailMessage(from, to, raw)` with read-only `from`,
+`to` and `raw`), so code that builds a message loads; celld itself sends no
+mail and has no `send_email` binding.
 
 ### [RPC](https://developers.cloudflare.com/workers/runtime-apis/rpc/)
 

@@ -28,7 +28,19 @@ use crate::wake::WakeFlusher;
 /// generation against the new deployment graph.
 pub(crate) struct Generations {
     pub(crate) current: Arc<Generation>,
+    /// Fork: the canary of a gradual deployment, serving beside `current`.
+    pub(crate) canary: Option<CanaryGeneration>,
     pub(crate) draining: Vec<Arc<Generation>>,
+}
+
+/// Fork: the second generation of a gradual deployment and its share.
+#[derive(Clone)]
+pub struct CanaryGeneration {
+    pub generation: Arc<Generation>,
+    /// The split every node derives from the same pointer.
+    pub split: Arc<celld_logic::rollout::Split>,
+    /// What the pointer says, for reports and for sticky keys.
+    pub pointer: Arc<crate::protocol::CanaryPointer>,
 }
 
 #[derive(Clone)]
@@ -60,6 +72,7 @@ impl CellRuntime {
         Ok(Self {
             generations: Arc::new(std::sync::RwLock::new(Generations {
                 current: generation,
+                canary: None,
                 draining: Vec::new(),
             })),
             data_dir: Arc::new(data_dir),
@@ -86,9 +99,10 @@ impl CellRuntime {
     }
 
     /// The generation an isolate was built for: the current one when the id
-    /// matches, otherwise a superseded generation still draining. Zero — the
-    /// tag of an isolate built outside any generation — and an id whose
-    /// generation has finished draining both resolve to the current one.
+    /// matches, otherwise the canary or a superseded generation still
+    /// draining. Zero — the tag of an isolate built outside any generation —
+    /// and an id whose generation has finished draining both resolve to the
+    /// current one.
     pub fn generation_by_id(&self, id: GenerationId) -> Arc<Generation> {
         // One lock over both halves: read separately, a caller from the
         // previous generation could observe the new one as current before
@@ -99,25 +113,104 @@ impl CellRuntime {
             return generations.current.clone();
         }
         generations
-            .draining
+            .canary
             .iter()
+            .map(|canary| &canary.generation)
+            .chain(&generations.draining)
             .find(|generation| generation.id == id)
             .cloned()
             .unwrap_or_else(|| generations.current.clone())
     }
 
+    /// Fork: the deployment version a generation id stands for, while the
+    /// node still holds that generation.
+    pub fn version_of_generation(&self, id: GenerationId) -> Option<String> {
+        let generations = self.generations.read().expect("generation lock poisoned");
+        std::iter::once(&generations.current)
+            .chain(generations.canary.iter().map(|canary| &canary.generation))
+            .chain(&generations.draining)
+            .find(|generation| generation.id == id)
+            .map(|generation| generation.version.clone())
+    }
+
+    /// Fork: the canary this node serves beside the current generation.
+    pub fn canary(&self) -> Option<CanaryGeneration> {
+        self.generations
+            .read()
+            .expect("generation lock poisoned")
+            .canary
+            .clone()
+    }
+
+    /// Fork: the generation a cell runs on: the canary's when a gradual
+    /// deployment assigns the cell to it, the current one otherwise. The
+    /// decision core makes the same choice from the same split, so a cell
+    /// placed here is not moved again.
+    pub fn generation_for_cell(&self, cell: &str) -> Arc<Generation> {
+        let generations = self.generations.read().expect("generation lock poisoned");
+        match &generations.canary {
+            Some(canary)
+                if canary.split.side_of_cell(cell) == celld_logic::rollout::Side::Canary =>
+            {
+                canary.generation.clone()
+            }
+            _ => generations.current.clone(),
+        }
+    }
+
+    /// Fork: the generation that serves a public request, and whether two
+    /// versions serve. `version` reads the request's explicit choice
+    /// (`stable`, `canary`, or a version id) given the script's name; it
+    /// wins when it names a version this node serves. `key` keeps one client
+    /// on one version. A request with neither is split by `draw`.
+    ///
+    /// Without a canary this is the read of the current generation it
+    /// always was: none of the closures runs.
+    pub fn generation_for_request(
+        &self,
+        version: impl FnOnce(&str) -> Option<String>,
+        key: impl FnOnce(&crate::protocol::CanaryPointer) -> Option<Vec<u8>>,
+        draw: impl FnOnce() -> u64,
+    ) -> (Arc<Generation>, bool) {
+        let generations = self.generations.read().expect("generation lock poisoned");
+        let Some(canary) = &generations.canary else {
+            return (generations.current.clone(), false);
+        };
+        match version(&generations.current.script_name).as_deref() {
+            Some("canary") => return (canary.generation.clone(), true),
+            Some("stable") => return (generations.current.clone(), true),
+            Some(version) if version == canary.generation.version => {
+                return (canary.generation.clone(), true)
+            }
+            Some(version) if version == generations.current.version => {
+                return (generations.current.clone(), true)
+            }
+            _ => {}
+        }
+        let side = match key(&canary.pointer) {
+            Some(key) => canary.split.side_of_key(&key),
+            None => canary.split.side_of_draw(draw()),
+        };
+        match side {
+            celld_logic::rollout::Side::Canary => (canary.generation.clone(), true),
+            celld_logic::rollout::Side::Stable => (generations.current.clone(), true),
+        }
+    }
+
     /// The id the next generation takes: one past the newest this node has
-    /// built, draining generations included, so an id is never reused while
-    /// an isolate still carries it.
+    /// built, the canary and the draining generations included, so an id is
+    /// never reused while an isolate still carries it.
     pub fn next_generation_id(&self) -> GenerationId {
         let generations = self.generations.read().expect("generation lock poisoned");
-        let draining = generations
-            .draining
+        generations
+            .canary
             .iter()
-            .map(|generation| generation.id)
+            .map(|canary| canary.generation.id)
+            .chain(generations.draining.iter().map(|generation| generation.id))
+            .chain(std::iter::once(generations.current.id))
             .max()
-            .unwrap_or(0);
-        generations.current.id.max(draining) + 1
+            .unwrap_or(0)
+            + 1
     }
 
     /// The generations still draining, for `/state`. Each one holds its

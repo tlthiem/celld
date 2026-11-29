@@ -591,6 +591,7 @@ async fn deploy_project(config: &Path, store: &Store, logs: bool) -> anyhow::Res
         region: None,
         dry_run: false,
         json: false,
+        canary: None,
         vars: read_dev_vars(config)?,
         local_images: true,
     })?;

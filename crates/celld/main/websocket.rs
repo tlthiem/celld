@@ -1202,7 +1202,11 @@ fn forwards_worker_websocket_header(name: &str) -> bool {
     )
 }
 
-pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHandle) -> HttpReply {
+pub(crate) async fn handle_websocket(
+    mut request: Request<Incoming>,
+    app: AppHandle,
+    remote: Option<std::net::IpAddr>,
+) -> HttpReply {
     let started = Instant::now();
     let cancellation = celld::runtime::RequestCancellationLifetime::stateless();
     let request_id = cancellation.request_id();
@@ -1211,6 +1215,9 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
         Err(error) => return response(StatusCode::BAD_REQUEST, format!("ws upgrade: {error}")),
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
+    // Fork: the version of this request, as for any other public request.
+    let (generation, _) = super::deployment::generation_for(runtime, request.headers(), remote);
+    let counted = generation.clone();
     let body_started = Instant::now();
     let (url, method, body, headers) = match request_payload(
         request,
@@ -1224,12 +1231,24 @@ pub(crate) async fn handle_websocket(mut request: Request<Incoming>, app: AppHan
     };
     let body_read_us = body_started.elapsed().as_micros() as u64;
     let worker_started = Instant::now();
-    let mut worker_response = match runtime
-        .fetch_worker_pool(url, method, body.into(), headers, cancellation)
-        .await
+    let mut worker_response = match RuntimeManager::fetch_worker_on(
+        generation,
+        url,
+        method,
+        body.into(),
+        headers,
+        cancellation,
+    )
+    .await
     {
-        Ok(response) => response,
+        Ok(response) => {
+            counted
+                .stats()
+                .record(response.status, worker_started.elapsed());
+            response
+        }
         Err(error) => {
+            counted.stats().record(500, worker_started.elapsed());
             emit_websocket_connection_timing(
                 runtime,
                 request_id,

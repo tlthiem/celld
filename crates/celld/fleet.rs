@@ -666,7 +666,16 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
     validate_bucket(&store).await?;
     crate::wake_format::ensure_ready(&store).await?;
     let started = std::time::Instant::now();
-    deploy::write(&store, &built).await?;
+    // Fork: `--canary` uploads the version beside the one that serves.
+    match options.canary {
+        Some(percent) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_millis() as u64);
+            deploy::write_canary(&store, &built, percent, now).await?;
+        }
+        None => deploy::write(&store, &built).await?,
+    }
     let location = format!(
         "{}://{}/{}{}",
         store.scheme(),
@@ -686,7 +695,13 @@ pub async fn run_deploy(arguments: Vec<String>) -> anyhow::Result<()> {
         location,
         dry_run: false,
     })?;
-    note!("Nodes adopt this version at their next pointer poll, without a restart.");
+    match options.canary {
+        Some(percent) => note!(
+            "Canary at {percent}%: nodes build it at their next pointer poll and serve it \
+             beside the stable version. `celld deployment status` shows the split."
+        ),
+        None => note!("Nodes adopt this version at their next pointer poll, without a restart."),
+    }
     out.finish()
 }
 
@@ -725,6 +740,12 @@ pub async fn load_current_worker(
 /// authority, so the node waits for it and then serves it, with no
 /// operator restart. A bucket or transport error still returns `Err`, so
 /// a misconfigured bucket fails the boot rather than waiting forever.
+/// Fork: whether the fleet-wide pointer exists now, so the caller knows
+/// whether `wait_for_deployment_pointer` will wait.
+pub async fn deployment_pointer_exists(bucket: &Bucket) -> anyhow::Result<bool> {
+    Ok(bucket.get(CURRENT_POINTER_KEY).await?.is_some())
+}
+
 pub async fn wait_for_deployment_pointer(bucket: &Bucket) -> anyhow::Result<()> {
     let mut waited = false;
     loop {
@@ -787,6 +808,7 @@ pub async fn load_queue_consumer_worker(
         version: consumer.version.clone(),
         prefix: consumer.prefix.clone(),
         rollout: Rollout { percent: 100 },
+        canary: None,
     };
     let pointer_key = format!("deploy/{}/current.json", consumer.script_name);
     let loaded = load_worker_at_pointer(bucket, pointer, &pointer_key, node).await?;
@@ -801,6 +823,29 @@ pub async fn load_queue_consumer_worker(
         consumer.script_name
     );
     Ok(loaded)
+}
+
+/// Fork: load one stored deployment of a script by its version, as the
+/// canary of a gradual deployment names it.
+pub async fn load_worker_at(
+    bucket: &Bucket,
+    script: &str,
+    version: &str,
+    prefix: &str,
+    node: String,
+) -> anyhow::Result<LoadedDeployment> {
+    anyhow::ensure!(
+        prefix == format!("deploy/{script}/{version}"),
+        "the canary {prefix} is not version {version} of script {script}"
+    );
+    let pointer = DeployPointer {
+        script_name: Some(script.to_string()),
+        version: version.to_string(),
+        prefix: prefix.to_string(),
+        rollout: Rollout { percent: 100 },
+        canary: None,
+    };
+    load_worker_at_pointer(bucket, pointer, CURRENT_POINTER_KEY, node).await
 }
 
 async fn load_worker_from_pointer(

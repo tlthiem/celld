@@ -30,6 +30,7 @@ pub mod queue;
 pub mod rebalance;
 pub mod region;
 pub mod restore;
+pub mod rollout;
 pub mod routing;
 pub mod schedule;
 pub mod sql;
@@ -852,6 +853,10 @@ pub struct State {
     /// adoption, so the pump reads it where it decides, and no cell can hold
     /// a swap flag it is not swapping under.
     swap_eager_classes: BTreeSet<String>,
+    /// Fork: the canary of a gradual deployment, when one runs beside the
+    /// current generation. A cell the split assigns to it belongs on its
+    /// generation, every other cell on the current one.
+    canary: Option<rollout::Canary>,
     /// The shedding latch. celld kept this in the executor, which meant the
     /// hysteresis -- the part with actual behaviour -- was the one piece the
     /// simulation could not reach. It is carried here so a sample
@@ -888,6 +893,7 @@ impl State {
             generation_changed_mono_ms: 0,
             swap_max_age_ms: 0,
             swap_eager_classes: BTreeSet::new(),
+            canary: None,
             resuming: false,
             resuming_cells: BTreeSet::new(),
             confirming: false,
@@ -5392,11 +5398,22 @@ impl State {
     /// at once: the engine's reserved cells hold no application state worth
     /// waiting for, and the cron cell must run the new schedule before the
     /// adoption arms it.
-    fn generation_changed(&mut self, generation: u64, max_age_ms: u64, eager_classes: &[String]) {
-        if generation <= self.current_generation {
+    fn generation_changed(
+        &mut self,
+        generation: u64,
+        max_age_ms: u64,
+        eager_classes: &[String],
+        canary: Option<rollout::Canary>,
+    ) {
+        // Fork: the same generation with another canary, or another share,
+        // is news too. An older generation never is.
+        if generation < self.current_generation
+            || (generation == self.current_generation && canary == self.canary)
+        {
             return;
         }
         self.current_generation = generation;
+        self.canary = canary;
         self.generation_changed_mono_ms = self.now_mono_ms;
         self.swap_max_age_ms = max_age_ms;
         self.swap_eager_classes = eager_classes.iter().cloned().collect();
@@ -5404,6 +5421,17 @@ impl State {
         // new one starts its own maximum age, so every cell is tried again.
         for cell in self.cells.values_mut() {
             cell.swap_deferred = false;
+        }
+    }
+
+    /// Fork: the generation a cell belongs on: the canary's when a gradual
+    /// deployment assigns the cell to it, the current one otherwise.
+    fn target_generation(&self, id: &str) -> u64 {
+        match &self.canary {
+            Some(canary) if canary.split.side_of_cell(id) == rollout::Side::Canary => {
+                canary.generation
+            }
+            _ => self.current_generation,
         }
     }
 
@@ -5461,7 +5489,6 @@ impl State {
         {
             return;
         }
-        let current = self.current_generation;
         let forced_by_age = self
             .now_mono_ms
             .saturating_sub(self.generation_changed_mono_ms)
@@ -5476,7 +5503,7 @@ impl State {
                     && !cell.swapping
                     && !cell.quiescing
                     && cell.releasing.is_none()
-                    && cell.generation != current
+                    && cell.generation != self.target_generation(id)
                     // A cell whose swap stood down parks nothing until its
                     // swap can finish at once: it is idle, or it is forced.
                     && (!cell.swap_deferred
@@ -5762,6 +5789,69 @@ impl State {
     /// The generation a cell's runtime was started on, if it has one.
     pub fn cell_generation(&self, id: &str) -> Option<u64> {
         self.cells.get(id).map(|cell| cell.generation)
+    }
+
+    /// Fork: what this node knows about one cell it has seen, for the
+    /// introspection routes. Read-only.
+    pub fn cell_view(&self, id: &str) -> Option<CellView> {
+        self.cells.get(id).map(|cell| self.view_of(id, cell))
+    }
+
+    /// Fork: the cells of one class that this node holds (owns, or has in
+    /// memory), in scope order, after `after`. At most `limit` of them.
+    pub fn held_cells(&self, class: &str, after: Option<&str>, limit: usize) -> Vec<CellView> {
+        let prefix = format!("{class}:");
+        let start = match after {
+            Some(after) if after > prefix.as_str() => std::ops::Bound::Excluded(after.to_string()),
+            _ => std::ops::Bound::Included(prefix.clone()),
+        };
+        self.cells
+            .range((start, std::ops::Bound::Unbounded))
+            .take_while(|(id, _)| id.starts_with(&prefix))
+            .filter(|(_, cell)| cell.held_epoch.is_some())
+            .take(limit)
+            .map(|(id, cell)| self.view_of(id, cell))
+            .collect()
+    }
+
+    /// Fork: per class, how many cells this node owns and how many of them
+    /// are in memory.
+    pub fn class_census(&self) -> BTreeMap<String, ClassCensus> {
+        let mut classes: BTreeMap<String, ClassCensus> = BTreeMap::new();
+        for (id, cell) in &self.cells {
+            if cell.held_epoch.is_none() {
+                continue;
+            }
+            let class = id.split_once(':').map_or(id.as_str(), |(class, _)| class);
+            let entry = classes.entry(class.to_string()).or_default();
+            entry.owned += 1;
+            if matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            ) {
+                entry.resident += 1;
+            }
+        }
+        classes
+    }
+
+    fn view_of(&self, id: &str, cell: &Cell) -> CellView {
+        CellView {
+            id: id.to_string(),
+            phase: phase_name(&cell.phase),
+            epoch: cell.held_epoch,
+            generation: cell.generation,
+            alarm_at_ms: match cell.alarm {
+                Some(AlarmState::Armed { at_ms, .. } | AlarmState::Firing { at_ms, .. }) => {
+                    Some(at_ms)
+                }
+                None => None,
+            },
+            idle_ms: self.now_mono_ms.saturating_sub(cell.last_used_mono_ms),
+            websockets: cell.websockets.len(),
+            active_requests: self.active_cells.get(id).copied().unwrap_or(0),
+            local_requests: cell.local_request_count,
+        }
     }
 
     /// The generation the node serves, as last announced.
@@ -7300,8 +7390,9 @@ pub fn on_event(state: &mut State, event: Event) -> Vec<Effect> {
             generation,
             max_age_ms,
             eager_classes,
+            canary,
             ..
-        } => state.generation_changed(generation, max_age_ms, &eager_classes),
+        } => state.generation_changed(generation, max_age_ms, &eager_classes, canary),
         Event::Published { op, result } => state.published(op, result, &mut effects),
         Event::DurabilityChecked { op, result } => state.durability_checked(
             op,
