@@ -9625,45 +9625,63 @@ const __WorkflowCell = (() => {
     }
     return meta;
   }
+  // Report the status as it is now. One report is in flight at a time and
+  // each reads the ledger when it is sent, so the index hears of the states
+  // in the order they happened and the last one it hears is the newest.
   async _wfReport() {
-    try {
-      const meta = this._wfNote();
-      const identity = this._wfIdentity;
-      if (identity === undefined) return;
-      const record = meta === undefined
-        ? { id: identity.instanceId, gone: true, updatedMs: Date.now() }
-        : {
-          id: meta.instanceId,
-          status: meta.status,
-          createdMs: meta.createdMs,
-          endedMs: meta.endedMs ?? null,
-          expiresMs: meta.expiresMs ?? null,
-          error: meta.error === undefined
-            ? null
-            : `${meta.error.name}: ${meta.error.message}`.slice(0, 300),
-          updatedMs: Date.now(),
-        };
-      const signature = JSON.stringify([
-        record.gone === true, record.status, record.endedMs, record.error,
-        meta?.generation,
-      ]);
-      if (this._wfReported === signature) return;
-      const sending = __cell.makeNamespace("__Workflow." + __cell.script)
-        .getByName(".index/" + identity.workflowName)
-        .__wfIndexReport({ records: [record] })
-        .then(
-          () => { this._wfReported = signature; },
-          () => {},
-        );
-      let timer;
-      await Promise.race([
-        sending,
-        new Promise((resolve) => { timer = setTimeout(resolve, __WF_INDEX_WAIT_MS); }),
-      ]);
-      clearTimeout(timer);
-    } catch {
-      // The index is advisory.
+    this._wfDirty = true;
+    if (this._wfFlushing === undefined) {
+      this._wfFlushing = (async () => {
+        try {
+          while (this._wfDirty) {
+            this._wfDirty = false;
+            await this._wfSendStatus();
+          }
+        } catch {
+          // The index is advisory. The next report sends the state again.
+        } finally {
+          this._wfFlushing = undefined;
+        }
+      })();
     }
+    let timer;
+    await Promise.race([
+      this._wfFlushing,
+      new Promise((resolve) => { timer = setTimeout(resolve, __WF_INDEX_WAIT_MS); }),
+    ]);
+    clearTimeout(timer);
+  }
+  async _wfSendStatus() {
+    const meta = this._wfNote();
+    const identity = this._wfIdentity;
+    if (identity === undefined) return;
+    const signature = meta === undefined
+      ? "gone"
+      : JSON.stringify([
+        meta.status, meta.endedMs ?? null, meta.error ?? null, meta.generation,
+      ]);
+    if (this._wfReported === signature) return;
+    // Later than every stamp this object sent before, also within one
+    // millisecond: the index keeps the report with the newest stamp.
+    const updatedMs = Math.max(Date.now(), (this._wfStamp ?? 0) + 1);
+    this._wfStamp = updatedMs;
+    const record = meta === undefined
+      ? { id: identity.instanceId, gone: true, updatedMs }
+      : {
+        id: meta.instanceId,
+        status: meta.status,
+        createdMs: meta.createdMs,
+        endedMs: meta.endedMs ?? null,
+        expiresMs: meta.expiresMs ?? null,
+        error: meta.error === undefined
+          ? null
+          : `${meta.error.name}: ${meta.error.message}`.slice(0, 300),
+        updatedMs,
+      };
+    await __cell.makeNamespace("__Workflow." + __cell.script)
+      .getByName(".index/" + identity.workflowName)
+      .__wfIndexReport({ records: [record] });
+    this._wfReported = signature;
   }
   _wfIndex() {
     const sql = this._state.storage.sql;
