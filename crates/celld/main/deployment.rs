@@ -117,15 +117,15 @@ fn sticky_key(
 }
 
 /// The generation that serves a public request: the current one, or the
-/// canary of a gradual deployment for its share of the requests.
+/// canary of a gradual deployment for its share of the requests. The flag
+/// says whether two versions serve.
 pub(super) fn generation_for(
     runtime: &RuntimeManager,
     headers: &HeaderMap,
     remote: Option<std::net::IpAddr>,
-) -> Arc<Generation> {
-    let version = requested_version(headers, runtime.generation().script_name());
+) -> (Arc<Generation>, bool) {
     runtime.generation_for_request(
-        version.as_deref(),
+        |script| requested_version(headers, script),
         |canary| sticky_key(headers, canary, remote),
         rand::random::<u64>,
     )
@@ -134,13 +134,15 @@ pub(super) fn generation_for(
 /// Count one answered public request for the version that served it, and
 /// name that version in the answer while two versions serve.
 pub(super) fn account(
-    runtime: &RuntimeManager,
     generation: &Generation,
+    split: bool,
     started: Instant,
     reply: &mut HttpReply,
 ) {
-    celld::rollout::stats(generation.version()).record(reply.status().as_u16(), started.elapsed());
-    if runtime.canary().is_some() {
+    generation
+        .stats()
+        .record(reply.status().as_u16(), started.elapsed());
+    if split {
         if let Ok(value) = hyper::header::HeaderValue::from_str(generation.version()) {
             reply.headers_mut().insert(
                 hyper::header::HeaderName::from_static(VERSION_HEADER),

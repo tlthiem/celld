@@ -1216,8 +1216,8 @@ pub(crate) async fn handle_websocket(
     };
     let runtime = app.runtime.as_ref().expect("WebSocket runtime checked");
     // Fork: the version of this request, as for any other public request.
-    let generation = super::deployment::generation_for(runtime, request.headers(), remote);
-    let version_stats = celld::rollout::stats(generation.version());
+    let (generation, _) = super::deployment::generation_for(runtime, request.headers(), remote);
+    let counted = generation.clone();
     let body_started = Instant::now();
     let (url, method, body, headers) = match request_payload(
         request,
@@ -1242,11 +1242,13 @@ pub(crate) async fn handle_websocket(
     .await
     {
         Ok(response) => {
-            version_stats.record(response.status, worker_started.elapsed());
+            counted
+                .stats()
+                .record(response.status, worker_started.elapsed());
             response
         }
         Err(error) => {
-            version_stats.record(500, worker_started.elapsed());
+            counted.stats().record(500, worker_started.elapsed());
             emit_websocket_connection_timing(
                 runtime,
                 request_id,

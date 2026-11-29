@@ -340,6 +340,9 @@ pub struct Generation {
     pub(crate) fence_image: Option<String>,
     /// Fork: what this deployment runs besides HTTP, for `/introspect/`.
     pub(crate) inventory: Arc<crate::introspect::Inventory>,
+    /// Fork: the request counters of this generation's version. Held here
+    /// so a request counts with a few atomic adds and takes no lock.
+    pub(crate) stats: Arc<crate::rollout::VersionStats>,
 }
 
 impl Generation {
@@ -374,6 +377,11 @@ impl Generation {
 
     pub fn has_cell_classes(&self) -> bool {
         !self.cell_configs.is_empty()
+    }
+
+    /// Fork: the counters of the public requests this version answers.
+    pub fn stats(&self) -> &crate::rollout::VersionStats {
+        &self.stats
     }
 
     /// Fork: the container classes of every script in the graph. A node
@@ -558,6 +566,7 @@ impl Generation {
         let region: Arc<str> = Arc::from(region);
         let primary_script = primary.script_name.clone();
         let version = primary.version.clone();
+        let stats = crate::rollout::stats(&version);
         let prefix = primary.prefix.clone();
         let mut all_containers = Vec::new();
         let mut fence_image = None;
@@ -681,6 +690,7 @@ impl Generation {
             containers: all_containers,
             fence_image,
             inventory,
+            stats,
         })
     }
 }

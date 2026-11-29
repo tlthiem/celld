@@ -2779,9 +2779,10 @@ async fn handle_ingress(
     let Some(runtime) = app.runtime.clone() else {
         return response(StatusCode::NOT_FOUND, "{\"error\":\"not_found\"}");
     };
-    let generation = deployment::generation_for(&runtime, request.headers(), connection.remote());
+    let (generation, split) =
+        deployment::generation_for(&runtime, request.headers(), connection.remote());
     let mut reply = serve_ingress(request, app, connection, generation.clone()).await;
-    deployment::account(&runtime, &generation, started, &mut reply);
+    deployment::account(&generation, split, started, &mut reply);
     reply
 }
 

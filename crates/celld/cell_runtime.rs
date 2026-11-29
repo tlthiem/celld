@@ -158,28 +158,32 @@ impl CellRuntime {
         }
     }
 
-    /// Fork: the generation that serves a public request. `version` is the
-    /// request's explicit choice (`stable`, `canary`, or a version id) and
+    /// Fork: the generation that serves a public request, and whether two
+    /// versions serve. `version` reads the request's explicit choice
+    /// (`stable`, `canary`, or a version id) given the script's name; it
     /// wins when it names a version this node serves. `key` keeps one client
     /// on one version. A request with neither is split by `draw`.
+    ///
+    /// Without a canary this is the read of the current generation it
+    /// always was: none of the closures runs.
     pub fn generation_for_request(
         &self,
-        version: Option<&str>,
+        version: impl FnOnce(&str) -> Option<String>,
         key: impl FnOnce(&crate::protocol::CanaryPointer) -> Option<Vec<u8>>,
         draw: impl FnOnce() -> u64,
-    ) -> Arc<Generation> {
+    ) -> (Arc<Generation>, bool) {
         let generations = self.generations.read().expect("generation lock poisoned");
         let Some(canary) = &generations.canary else {
-            return generations.current.clone();
+            return (generations.current.clone(), false);
         };
-        match version {
-            Some("canary") => return canary.generation.clone(),
-            Some("stable") => return generations.current.clone(),
+        match version(&generations.current.script_name).as_deref() {
+            Some("canary") => return (canary.generation.clone(), true),
+            Some("stable") => return (generations.current.clone(), true),
             Some(version) if version == canary.generation.version => {
-                return canary.generation.clone()
+                return (canary.generation.clone(), true)
             }
             Some(version) if version == generations.current.version => {
-                return generations.current.clone()
+                return (generations.current.clone(), true)
             }
             _ => {}
         }
@@ -188,8 +192,8 @@ impl CellRuntime {
             None => canary.split.side_of_draw(draw()),
         };
         match side {
-            celld_logic::rollout::Side::Canary => canary.generation.clone(),
-            celld_logic::rollout::Side::Stable => generations.current.clone(),
+            celld_logic::rollout::Side::Canary => (canary.generation.clone(), true),
+            celld_logic::rollout::Side::Stable => (generations.current.clone(), true),
         }
     }
 
