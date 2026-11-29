@@ -109,6 +109,16 @@ impl CellRuntime {
     /// The id the next generation takes: one past the newest this node has
     /// built, draining generations included, so an id is never reused while
     /// an isolate still carries it.
+    /// Fork: the deployment version a generation id stands for, while the
+    /// node still holds that generation.
+    pub fn version_of_generation(&self, id: GenerationId) -> Option<String> {
+        let generations = self.generations.read().expect("generation lock poisoned");
+        std::iter::once(&generations.current)
+            .chain(&generations.draining)
+            .find(|generation| generation.id == id)
+            .map(|generation| generation.version.clone())
+    }
+
     pub fn next_generation_id(&self) -> GenerationId {
         let generations = self.generations.read().expect("generation lock poisoned");
         let draining = generations
@@ -264,6 +274,16 @@ impl CellRuntime {
             .join("ltx")
             .join(format!("e{epoch}"))
             .join("db.sqlite")
+    }
+
+    /// Fork: the size of a cell's SQLite files on this node's disk, when it
+    /// has them: the database and its write-ahead log. File metadata only.
+    pub fn local_storage_bytes(&self, cell: &str, epoch: u64) -> Option<u64> {
+        let database = self.db_path(cell, epoch);
+        let size = std::fs::metadata(&database).ok()?.len();
+        let mut wal = database.into_os_string();
+        wal.push("-wal");
+        Some(size + std::fs::metadata(wal).map_or(0, |meta| meta.len()))
     }
 
     pub fn alarm_covered(&self, cell: &str, alarm: celld_logic::wake::AlarmSnapshot) -> bool {

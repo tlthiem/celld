@@ -298,6 +298,8 @@ pub struct Generation {
     /// See `Manifest::fence_image`; the first script's, they are all the
     /// same image when one celld deployed them.
     pub(crate) fence_image: Option<String>,
+    /// Fork: what this deployment runs besides HTTP, for `/introspect/`.
+    pub(crate) inventory: Arc<crate::introspect::Inventory>,
 }
 
 impl Generation {
@@ -332,6 +334,12 @@ impl Generation {
 
     pub fn has_cell_classes(&self) -> bool {
         !self.cell_configs.is_empty()
+    }
+
+    /// Fork: the cron triggers, queues, workflows and Durable Object classes
+    /// of this deployment.
+    pub fn inventory(&self) -> &crate::introspect::Inventory {
+        &self.inventory
     }
 
     /// The reserved cell carrying this deployment's cron schedule, or `None`
@@ -468,6 +476,7 @@ impl Generation {
         let GenerationOptions { node, region } = options;
         let DeploymentGraph { primary, cohosted } = graph;
         crate::runtime::init_engine();
+        let inventory = Arc::new(crate::introspect::Inventory::of(&primary, &cohosted));
 
         // A Queue class is shared by every co-hosted script, but its broker
         // needs the consumer script rather than whichever script happened to
@@ -625,6 +634,7 @@ impl Generation {
             assets,
             containers: all_containers,
             fence_image,
+            inventory,
         })
     }
 }

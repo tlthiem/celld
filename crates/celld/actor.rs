@@ -600,6 +600,11 @@ pub enum Message {
     Snapshot {
         reply: oneshot::Sender<(String, Vec<celld_logic::DrainPin>, SwapCensus)>,
     },
+    /// Fork: a read of the core's cell table for the introspection routes.
+    Introspect {
+        query: IntrospectQuery,
+        reply: oneshot::Sender<IntrospectAnswer>,
+    },
     Health {
         reply: oneshot::Sender<bool>,
     },
@@ -1307,6 +1312,26 @@ pub enum ActorInput {
 /// the limit. The value keeps the large git-pack ingress use case supported.
 pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 1 << 30;
 
+/// Fork: what the introspection routes ask the core.
+pub enum IntrospectQuery {
+    /// Owned and resident cells by class.
+    Classes,
+    /// One cell, if this node has seen it.
+    Cell(String),
+    /// The cells of a class this node holds, in scope order.
+    Held {
+        class: String,
+        after: Option<String>,
+        limit: usize,
+    },
+}
+
+/// Fork: the core's answer to an [`IntrospectQuery`].
+pub enum IntrospectAnswer {
+    Classes(BTreeMap<String, celld_logic::ClassCensus>),
+    Cells(Vec<celld_logic::CellView>),
+}
+
 /// The generation census `/state` reports beside the serving deployment.
 pub struct SwapCensus {
     /// Resident cells moving to the current generation right now.
@@ -1864,6 +1889,13 @@ impl AppHandle {
         {
             let _ = receive.await;
         }
+    }
+
+    /// Fork: ask the core about its cells. `None` when the core stopped.
+    pub async fn introspect(&self, query: IntrospectQuery) -> Option<IntrospectAnswer> {
+        let (reply, receive) = oneshot::channel();
+        self.tx.send(Message::Introspect { query, reply }).ok()?;
+        receive.await.ok()
     }
 
     pub async fn snapshot(&self) -> String {
@@ -3218,6 +3250,26 @@ impl Actor {
                     generations,
                 };
                 let _ = reply.send((self.state_json(), self.state.drain_pins(), census));
+            }
+            Message::Introspect { query, reply } => {
+                let answer = match query {
+                    IntrospectQuery::Classes => {
+                        IntrospectAnswer::Classes(self.state.class_census())
+                    }
+                    IntrospectQuery::Cell(cell) => {
+                        IntrospectAnswer::Cells(self.state.cell_view(&cell).into_iter().collect())
+                    }
+                    IntrospectQuery::Held {
+                        class,
+                        after,
+                        limit,
+                    } => IntrospectAnswer::Cells(self.state.held_cells(
+                        &class,
+                        after.as_deref(),
+                        limit,
+                    )),
+                };
+                let _ = reply.send(answer);
             }
             Message::Health { reply } => {
                 let _ = reply.send(self.state.ready_to_serve());

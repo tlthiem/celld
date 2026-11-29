@@ -3270,6 +3270,10 @@ async fn handle_internal(
         "/peer/handoff" => internal_handoff(request, app).await,
         _ if path.starts_with("/peer/log/") => internal_log(request, app, path.clone()).await,
         "/state" => response(StatusCode::OK, app.snapshot().await),
+        // Fork: cron triggers, queues, workflows and Durable Objects.
+        _ if path == "/introspect" || path.starts_with("/introspect/") => {
+            introspect::handle(request, app, &path).await
+        }
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
@@ -3360,6 +3364,18 @@ async fn handle_internal(
                     format!(
                         "{{\"error\":\"{class} is a runtime class and is not reachable over /do/; {hint}\"}}"
                     ),
+                ));
+            }
+            // Fork: the cron cell runs the `scheduled` handler on request
+            // since it has a trigger operation, so it left this route too.
+            // The node arms it itself; an operator uses `/introspect/cron`.
+            if cell
+                .split_once(':')
+                .is_some_and(|(class, _)| class == celld_logic::cron::RESERVED_CLASS)
+            {
+                return Ok(response(
+                    StatusCode::FORBIDDEN,
+                    "{\"error\":\"the cron schedule is not reachable over /do/; use /introspect/cron\"}",
                 ));
             }
             let (url, method, body, headers) = match ingress_payload(
@@ -3820,6 +3836,9 @@ async fn recover_with_follower_listener(
 }
 #[path = "main/cli.rs"]
 mod cli;
+// Fork: the `/introspect/` routes.
+#[path = "main/introspect.rs"]
+mod introspect;
 #[path = "main/peer_listener.rs"]
 mod peer_listener;
 use cli::{action_from_process, print_help, Action};
@@ -5319,6 +5338,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     // a cron change travels with the deployment that carries it.
     spawn_cron_arm(app.clone());
     if let Some(bucket) = deploy_bucket {
+        celld::introspect::install_bucket(bucket.clone());
         start_pointer_watcher(
             app.clone(),
             bucket,

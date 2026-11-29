@@ -1356,3 +1356,34 @@ pub enum StopCause {
     /// core answers the stop with `StartRuntime` instead of a terminal phase.
     Swap,
 }
+
+/// Fork: what a node knows about one cell it holds, as the introspection
+/// routes report it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CellView {
+    pub id: CellId,
+    /// The reported phase name, as in `/state`.
+    pub phase: &'static str,
+    /// The epoch this node holds the cell at, if it owns it.
+    pub epoch: Option<Epoch>,
+    /// The application generation the cell's runtime started on. Zero when
+    /// it has none.
+    pub generation: u64,
+    /// The alarm this node has armed or is firing for the cell.
+    pub alarm_at_ms: Option<i64>,
+    /// How long ago the cell last did something, on the monotonic clock.
+    pub idle_ms: u64,
+    pub websockets: usize,
+    pub active_requests: usize,
+    /// Requests this process routed to the cell.
+    pub local_requests: u64,
+}
+
+/// Fork: the cells of one class on this node.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ClassCensus {
+    /// Cells this node owns, dormant ones included.
+    pub owned: usize,
+    /// Cells in memory.
+    pub resident: usize,
+}

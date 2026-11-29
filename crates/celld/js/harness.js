@@ -5881,6 +5881,8 @@ __celld.__fireAlarm = async (scope, scheduledTime, retryCount) => {
 // The schedule itself is never stored here. `__cell.crons` comes from the
 // deployment the cell is running under, so changing a cron expression takes
 // effect on the next activation and needs no migration of an armed alarm.
+// Fork: how many runs the cron cell remembers, over all expressions.
+const __CRON_HISTORY = 50;
 class CelldCronSchedule {
   constructor(state) {
     this._state = state;
@@ -5901,7 +5903,32 @@ class CelldCronSchedule {
   // cell has no client to wake it. Arming is idempotent -- the same schedule
   // and the same clock give the same answer -- so it does not matter which
   // node wins the cell.
-  async fetch() {
+  async fetch(request) {
+    // Fork: the operator protocol of the node's `/introspect/cron` routes.
+    // The node is the only caller: `/do/` refuses this class.
+    const path = request === undefined ? "/arm" : new URL(request.url).pathname;
+    if (path === "/info") return Response.json({ result: await this._info() });
+    if (path === "/trigger") {
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json({ error: "invalid cron request" }, { status: 400 });
+      }
+      const crons = __cell.crons || [];
+      const index = crons.indexOf(body.cron);
+      if (index < 0) {
+        return Response.json(
+          { error: `no cron trigger ${JSON.stringify(body.cron)} in this deployment` },
+          { status: 404 },
+        );
+      }
+      // Not an occurrence: the armed alarm and a pending retry stay as they
+      // are, and a failure here owes nothing.
+      const run = await this._exclusive(() => this._invoke(index, Date.now(), 0, true));
+      await this._record([run]);
+      return Response.json({ result: { run } });
+    }
     // A pending retry is a deadline this cell already owes, and re-arming
     // would move it to the next occurrence and lose the tick it owes with it.
     if (this._owed !== null) return new Response(null, { status: 204 });
@@ -5912,7 +5939,110 @@ class CelldCronSchedule {
     if (armed === null || armed > Date.now()) await this._arm(null, [], false);
     return new Response(null, { status: 204 });
   }
+  // Fork: one handler at a time, also between an occurrence and a manual
+  // trigger, which arrive as different events of this cell.
+  async _exclusive(work) {
+    const before = this._busy ?? Promise.resolve();
+    let release;
+    this._busy = new Promise((resolve) => { release = resolve; });
+    await before;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+  // Fork: run one expression's handler and describe the run. `noRetry` is
+  // reported so the alarm path can decide what the failure owes.
+  async _invoke(index, occurrence, attempt, manual) {
+    const crons = __cell.crons || [];
+    let noRetry = false;
+    const controller = {
+      // The occurrence, never the instant this attempt started, so a late
+      // run and a retry both report the minute they were scheduled for.
+      scheduledTime: occurrence,
+      cron: crons[index],
+      noRetry() { noRetry = true; },
+    };
+    const run = {
+      cron: crons[index],
+      scheduledTime: occurrence,
+      startedAt: Date.now(),
+      durationMs: 0,
+      outcome: "ok",
+      attempt,
+      node: __cell.node ?? null,
+      manual,
+    };
+    const ctx = __beginEvent();
+    try {
+      if (typeof __cell.selfScheduled !== "function")
+        throw new Error(
+          "a cron trigger needs the Worker to export a `scheduled` handler");
+      await __cell.selfScheduled(controller, __cell.env, ctx);
+    } catch (error) {
+      // Swallowed on purpose: this handler owns the re-arm, so throwing
+      // would hand the deadline to the generic alarm retry and lose the
+      // next occurrence with it.
+      console.error(
+        `scheduled handler for cron ${JSON.stringify(crons[index])} failed:`,
+        error);
+      run.outcome = "error";
+      run.error = String(error?.message ?? error).slice(0, 500);
+      run.noRetry = noRetry;
+    } finally {
+      const drain = __endEvent();
+      // The alarm turn is the only host owner for this scheduled event.
+      // Dropping its drain lets the actor turn end with waitUntil work still
+      // pending, so an I/O promise can remain unresolved forever.
+      if (drain !== null) await drain;
+    }
+    run.durationMs = Date.now() - run.startedAt;
+    return run;
+  }
+  // Fork: the last runs, newest first, for `/introspect/cron`. One write for
+  // each occurrence. A failed write loses history, never a trigger.
+  async _record(runs) {
+    if (runs.length === 0) return;
+    try {
+      const history = (await this._state.storage.get("__cron.history")) ?? [];
+      await this._state.storage.put(
+        "__cron.history",
+        [...runs.slice().reverse(), ...history].slice(0, __CRON_HISTORY),
+      );
+    } catch (error) {
+      console.error("cron run history not written:", error);
+    }
+  }
+  async _info() {
+    const crons = __cell.crons || [];
+    const now = Date.now();
+    const history = (await this._state.storage.get("__cron.history")) ?? [];
+    return {
+      script: __cell.script,
+      node: __cell.node ?? null,
+      now,
+      armedAt: await this._state.storage.getAlarm(),
+      pendingRetry: this._owed === null
+        ? null
+        : {
+          scheduledTime: this._owed.at,
+          at: this._owed.armedFor,
+          crons: this._owed.indices.map((index) => crons[index]),
+          attempt: this._retry,
+        },
+      crons: crons.map((cron) => ({
+        cron,
+        nextRun: __cron_plan([cron], -1, now, 0, false).armAt,
+        lastRun: history.find((run) => run.cron === cron && !run.manual) ?? null,
+      })),
+      history,
+    };
+  }
   async alarm(info) {
+    return await this._exclusive(() => this._alarm(info));
+  }
+  async _alarm(info) {
     const crons = __cell.crons || [];
     // A retry wake carries the backoff instant as its deadline, so what to run
     // and what time to report both come from the record the failure left. Only
@@ -5929,38 +6059,15 @@ class CelldCronSchedule {
       ? __cron_plan(crons, info.scheduledTime, Date.now(), 0, false).matching
       : owed.indices;
     const failed = [];
+    const runs = [];
     for (const index of due) {
-      let noRetry = false;
-      const controller = {
-        // The occurrence, never the instant this attempt started, so a late
-        // run and a retry both report the minute they were scheduled for.
-        scheduledTime: occurrence,
-        cron: crons[index],
-        noRetry() { noRetry = true; },
-      };
-      const ctx = __beginEvent();
-      try {
-        if (typeof __cell.selfScheduled !== "function")
-          throw new Error(
-            "a cron trigger needs the Worker to export a `scheduled` handler");
-        await __cell.selfScheduled(controller, __cell.env, ctx);
-      } catch (error) {
-        // Swallowed on purpose: this handler owns the re-arm below, so
-        // throwing would hand the deadline to the generic alarm retry and
-        // lose the next occurrence with it.
-        console.error(
-          `scheduled handler for cron ${JSON.stringify(crons[index])} failed:`,
-          error);
-        if (!noRetry) failed.push(index);
-      } finally {
-        const drain = __endEvent();
-        // The alarm turn is the only host owner for this scheduled event.
-        // Dropping its drain lets the actor turn end with waitUntil work still
-        // pending, so an I/O promise can remain unresolved forever.
-        if (drain !== null) await drain;
-      }
+      const run = await this._invoke(
+        index, occurrence, owed === null ? 0 : this._retry, false);
+      if (run.outcome === "error" && !run.noRetry) failed.push(index);
+      runs.push(run);
     }
     await this._arm(occurrence, failed, owed !== null);
+    await this._record(runs);
   }
   // `occurrence` is the tick just handled, or null when the cell is only
   // arming, `failed` holds the expressions of it still owed, and `retried`
@@ -6451,6 +6558,88 @@ class __QueueCell {
 
   _paused() {
     return this._meta("paused") === "1";
+  }
+
+  // Fork: lifetime counters of this queue, for `info`. Each one changes in
+  // the transaction of the row transition it counts.
+  _bump(name, by) {
+    if (by <= 0) return;
+    this._open().exec(
+      `INSERT INTO ${__QUEUE_META} (name, value) VALUES (?, ?)
+       ON CONFLICT(name) DO UPDATE
+         SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT)`,
+      "count." + name,
+      String(by),
+      by,
+    );
+  }
+
+  _counters() {
+    const counters = {
+      delivered: 0, acked: 0, retried: 0, deadLettered: 0, dropped: 0,
+    };
+    for (const row of this._open().exec(
+      `SELECT name, value FROM ${__QUEUE_META}
+        WHERE name >= 'count.' AND name < 'count/'`,
+    ).toArray()) {
+      const name = row.name.slice("count.".length);
+      if (name in counters) counters[name] = Number(row.value);
+    }
+    return counters;
+  }
+
+  // Fork: what `info` adds for the node's `/introspect/queues` routes. The
+  // in-flight query reads the lease index, which `max_concurrency` times
+  // `max_batch_size` bounds; the other two count index ranges.
+  _detail(now = Date.now()) {
+    const sql = this._open();
+    const inFlight = sql.exec(
+      `SELECT COUNT(*) AS messages, COUNT(DISTINCT lease_id) AS batches
+         FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_lease
+        WHERE lease_id IS NOT NULL AND leased_until > ?`,
+      now,
+    ).toArray()[0];
+    const delayed = sql.exec(
+      `SELECT COUNT(*) AS count
+         FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_ready
+        WHERE purge_on_settle = 0 AND dlq_target IS NULL
+          AND lease_id IS NULL AND visible_at > ?`,
+      now,
+    ).toArray()[0].count;
+    const moving = sql.exec(
+      `SELECT COUNT(*) AS count
+         FROM ${__QUEUE_MESSAGES} INDEXED BY ${__QUEUE_MESSAGES}_moving
+        WHERE dlq_target IS NOT NULL`,
+    ).toArray()[0].count;
+    const deadLetters = sql.exec(
+      `SELECT COUNT(*) AS count FROM ${__QUEUE_MESSAGES}
+        WHERE dead_letter_source IS NOT NULL AND dlq_target IS NULL
+          AND purge_on_settle = 0`,
+    ).toArray()[0].count;
+    const consumer = __cell.queueConsumers?.[this.queue];
+    return {
+      queue: this.queue,
+      node: __cell.node ?? null,
+      now,
+      inFlightMessages: inFlight.messages,
+      inFlightBatches: inFlight.batches,
+      delayedCount: delayed,
+      movingCount: moving,
+      // Messages that arrived here as dead letters of another queue.
+      deadLetterCount: deadLetters,
+      counters: this._counters(),
+      consumer: consumer === undefined
+        ? null
+        : {
+          script: consumer.script ?? null,
+          maxBatchSize: consumer.maxBatchSize,
+          maxBatchTimeoutMs: consumer.maxBatchTimeoutMs,
+          maxRetries: consumer.maxRetries,
+          maxConcurrency: consumer.maxConcurrency ?? null,
+          retryDelaySeconds: consumer.retryDelaySeconds ?? null,
+          deadLetterQueue: consumer.deadLetterQueue ?? null,
+        },
+    };
   }
 
   _metrics(now = Date.now(), waitingOnly = false) {
@@ -6969,6 +7158,22 @@ class __QueueCell {
           now,
         );
       }
+      // Fork: an expired lease is one failed delivery.
+      let expiredRetries = 0;
+      let expiredDead = 0;
+      let expiredDropped = 0;
+      for (const lease of reclaimed) {
+        const kind = expiryBySeq.get(lease.seq).action.kind;
+        if (kind === "retry") expiredRetries += 1;
+        else if (kind === "exhausted") {
+          if (consumer.deadLetterQueue === undefined) expiredDropped += 1;
+          else expiredDead += 1;
+        }
+      }
+      this._bump("delivered", installs.length);
+      this._bump("retried", expiredRetries);
+      this._bump("deadLettered", expiredDead);
+      this._bump("dropped", expiredDropped);
     });
     if (installs.length === 0) return null;
     const leasedQuery =
@@ -7257,10 +7462,19 @@ class __QueueCell {
     );
     const sql = this._open();
     this.ctx.storage.transactionSync(() => {
+      // Fork: the counters of `info`.
+      let acked = 0;
+      let retried = 0;
+      let deadLettered = 0;
+      let dropped = 0;
       for (const { row, retry } of decisions) {
         const policy = retryById.get(row.id);
         if (row.purge_on_settle !== 0 || !retry ||
             (policy.exhausted && consumer.deadLetterQueue === undefined)) {
+          if (row.purge_on_settle === 0) {
+            if (retry) dropped += 1;
+            else acked += 1;
+          }
           sql.exec(
             `DELETE FROM ${__QUEUE_MESSAGES}
               WHERE seq = ? AND lease_id = ? AND lease_generation = ?`,
@@ -7270,6 +7484,8 @@ class __QueueCell {
           );
           continue;
         }
+        if (policy.exhausted) deadLettered += 1;
+        else retried += 1;
         if (policy.exhausted) {
           sql.exec(
             `UPDATE ${__QUEUE_MESSAGES}
@@ -7296,6 +7512,10 @@ class __QueueCell {
           row.lease_generation,
         );
       }
+      this._bump("acked", acked);
+      this._bump("retried", retried);
+      this._bump("deadLettered", deadLettered);
+      this._bump("dropped", dropped);
     });
     try {
       await this._driveDlq();
@@ -7492,7 +7712,17 @@ class __QueueCell {
         const stored = this._open().exec(
           `SELECT stored_count FROM ${__QUEUE_STATS} WHERE id = 1`,
         ).toArray()[0].stored_count;
-        return Response.json({ result: { ...metrics, stored, paused: this._paused() } });
+        return Response.json({
+          result: {
+            ...metrics,
+            stored,
+            paused: this._paused(),
+            // Fork: `detail: true` adds what the introspection routes show.
+            ...(body.detail === true
+              ? { waiting: this._metrics(Date.now(), true), ...this._detail() }
+              : {}),
+          },
+        });
       }
       if (body.op === "purge") {
         return Response.json({ result: await this._purge() });
@@ -7995,6 +8225,10 @@ const __WF_LOCATION_HINTS = new Set([
 // sane un-stepped await and short enough that a truly never-settling
 // promise fails the instance instead of wedging the alarm handler.
 const __WF_STALL_GRACE_MS = 60000;
+// Fork: how long an instance waits for the workflow index to take a status
+// report, and how many ledger records one description reads.
+const __WF_INDEX_WAIT_MS = 2000;
+const __WF_DESCRIBE_SCAN = 5000;
 const __WF_UNITS = {
   second: 1000,
   minute: 60000,
@@ -8507,6 +8741,9 @@ const __wfMakeStep = (driver) => {
       }
       const attempt = (record === undefined ? 0 : record.attempt) + 1;
       const historyOrdinal = record?.ordinal ?? ordinal;
+      // Fork: when the first attempt started and when the step ended, for
+      // the instance description. A replay reads neither.
+      const startedMs = record?.startedMs ?? Date.now();
       const retries = config.retries ??
         { limit: 5, delay: 10000, backoff: "exponential" };
       const timeout = config.timeout ?? "10 minutes";
@@ -8536,6 +8773,7 @@ const __wfMakeStep = (driver) => {
           status: "running",
           attempt: attempt - 1,
           ordinal: historyOrdinal,
+          startedMs,
         });
         const value = await __wfTimeout(
           __wfEnterStep(name, async () => callback(context)),
@@ -8551,6 +8789,9 @@ const __wfMakeStep = (driver) => {
           status: "completed",
           value,
           ordinal: historyOrdinal,
+          attempt,
+          startedMs,
+          endedMs: Date.now(),
         });
         return { value };
       } catch (error) {
@@ -8567,6 +8808,9 @@ const __wfMakeStep = (driver) => {
             status: "failed",
             error: __wfErrorRecord(error),
             ordinal: historyOrdinal,
+            attempt,
+            startedMs,
+            endedMs: Date.now(),
           });
           throw error;
         }
@@ -8597,6 +8841,8 @@ const __wfMakeStep = (driver) => {
           attempt,
           nextAt,
           ordinal: historyOrdinal,
+          startedMs,
+          lastError: __wfErrorRecord(error),
         });
         return { block: nextAt, kind: "retry" };
       }
@@ -8608,6 +8854,7 @@ const __wfMakeStep = (driver) => {
       return { value: undefined };
     }
     const historyOrdinal = record?.ordinal ?? ordinal;
+    const startedMs = record?.startedMs ?? Date.now();
     let at = record === undefined ? undefined : record.deadline;
     if (at === undefined) {
       // The absolute deadline is computed once and persisted. Recomputing
@@ -8625,6 +8872,7 @@ const __wfMakeStep = (driver) => {
         status: "sleeping",
         deadline: at,
         ordinal: historyOrdinal,
+        startedMs,
       });
     }
     if (at <= Date.now()) {
@@ -8632,6 +8880,8 @@ const __wfMakeStep = (driver) => {
         kind: "sleep",
         status: "completed",
         ordinal: historyOrdinal,
+        startedMs,
+        endedMs: Date.now(),
       });
       return { value: undefined };
     }
@@ -8699,6 +8949,7 @@ const __wfMakeStep = (driver) => {
             type: checked.type,
             deadline: Date.now() + checked.timeoutMs,
             ordinal,
+            startedMs: Date.now(),
           };
           await storage.put(key, record);
         }
@@ -8713,8 +8964,11 @@ const __wfMakeStep = (driver) => {
           await storage.put(key, {
             kind: "event",
             status: "failed",
+            type: record.type,
             error: __wfErrorRecord(error),
             ordinal: record.ordinal,
+            startedMs: record.startedMs,
+            endedMs: Date.now(),
           });
           throw error;
         }
@@ -8747,8 +9001,11 @@ const __wfMakeStep = (driver) => {
             storage.kv.put(key, {
               kind: "event",
               status: "completed",
+              type: current.type,
               value,
               ordinal: current.ordinal,
+              startedMs: current.startedMs,
+              endedMs: Date.now(),
             });
             return { value };
           }
@@ -8797,7 +9054,7 @@ const __WorkflowCell = (() => {
   // alarm writes inside transactionSync(). The public async alarm API runs
   // after that commit, while a global helper would let application code
   // split metadata from its wake or invoke the raw operation after commit.
-  return class __WorkflowCell {
+  const Cell = class __WorkflowCell {
   constructor(state) {
     this._state = state;
   }
@@ -8859,6 +9116,7 @@ const __WorkflowCell = (() => {
   }
   async __wfDelete() {
     const storage = this._state.storage;
+    this._wfNote();
     const deleted = transactionSync(storage, (transaction) => {
       const meta = transaction.kv.get("__wf.meta");
       if (meta === undefined) return false;
@@ -8866,6 +9124,9 @@ const __WorkflowCell = (() => {
       clearInstance(transaction);
       return true;
     });
+    // Fork: the abort below ends this object, so the index hears of the
+    // deletion first.
+    await this._wfReport();
     // Throw after the transaction commits. An expiry discovered here must
     // keep its cleanup even though delete() reports that the instance is gone.
     if (!deleted) throw __wfError("instance does not exist");
@@ -9235,6 +9496,9 @@ const __WorkflowCell = (() => {
     ) {
       return;
     }
+    // Fork: not awaited. A step can run for minutes, and the index should
+    // say so before it ends.
+    this._wfReport();
     const step = __wfMakeStep(driver);
     const event = {
       payload: meta.params,
@@ -9336,7 +9600,343 @@ const __WorkflowCell = (() => {
       /*__CELLD_TEST_WORKFLOW_TERMINAL_ALARM_SET__*/
     });
   }
+
+  // ---- Fork: introspection ---------------------------------------------
+  //
+  // Two things an operator could not ask before: what one instance did, and
+  // which instances a workflow has. The first is read from this cell's own
+  // ledger. The second needs an index, because an instance is addressed by a
+  // hash of its name and nothing lists the names: each workflow has one more
+  // cell of this class, named `.index/<workflow>`, that holds one row for
+  // each instance. An instance reports its status to it after each change.
+  // The report is advisory: it never fails or delays the instance past
+  // `__WF_INDEX_WAIT_MS`, and an instance whose report was lost reports again
+  // the next time it runs.
+
+  // The identity of this instance, kept in memory so a report can still
+  // name it after its ledger is gone.
+  _wfNote() {
+    const meta = this._state.storage.kv.get("__wf.meta");
+    if (meta !== undefined) {
+      this._wfIdentity = {
+        workflowName: meta.workflowName,
+        instanceId: meta.instanceId,
+      };
+    }
+    return meta;
+  }
+  async _wfReport() {
+    try {
+      const meta = this._wfNote();
+      const identity = this._wfIdentity;
+      if (identity === undefined) return;
+      const record = meta === undefined
+        ? { id: identity.instanceId, gone: true, updatedMs: Date.now() }
+        : {
+          id: meta.instanceId,
+          status: meta.status,
+          createdMs: meta.createdMs,
+          endedMs: meta.endedMs ?? null,
+          expiresMs: meta.expiresMs ?? null,
+          error: meta.error === undefined
+            ? null
+            : `${meta.error.name}: ${meta.error.message}`.slice(0, 300),
+          updatedMs: Date.now(),
+        };
+      const signature = JSON.stringify([
+        record.gone === true, record.status, record.endedMs, record.error,
+        meta?.generation,
+      ]);
+      if (this._wfReported === signature) return;
+      const sending = __cell.makeNamespace("__Workflow." + __cell.script)
+        .getByName(".index/" + identity.workflowName)
+        .__wfIndexReport({ records: [record] })
+        .then(
+          () => { this._wfReported = signature; },
+          () => {},
+        );
+      let timer;
+      await Promise.race([
+        sending,
+        new Promise((resolve) => { timer = setTimeout(resolve, __WF_INDEX_WAIT_MS); }),
+      ]);
+      clearTimeout(timer);
+    } catch {
+      // The index is advisory.
+    }
+  }
+  _wfIndex() {
+    const sql = this._state.storage.sql;
+    if (this._wfIndexReady) return sql;
+    sql.exec(
+      `CREATE TABLE IF NOT EXISTS __wf_index (
+         id TEXT PRIMARY KEY,
+         status TEXT NOT NULL,
+         created_ms INTEGER NOT NULL,
+         updated_ms INTEGER NOT NULL,
+         ended_ms INTEGER,
+         expires_ms INTEGER,
+         error TEXT
+       ) WITHOUT ROWID`,
+    );
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS __wf_index_created
+         ON __wf_index (created_ms DESC, id DESC)`,
+    );
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS __wf_index_status
+         ON __wf_index (status, created_ms DESC, id DESC)`,
+    );
+    sql.exec(
+      `CREATE INDEX IF NOT EXISTS __wf_index_expires
+         ON __wf_index (expires_ms) WHERE expires_ms IS NOT NULL`,
+    );
+    this._wfIndexReady = true;
+    return sql;
+  }
+  async __wfIndexReport({ records }) {
+    if (!Array.isArray(records) || records.length > 1000) {
+      throw __wfError("an index report carries at most 1000 records");
+    }
+    const sql = this._wfIndex();
+    const now = Date.now();
+    this._state.storage.transactionSync(() => {
+      for (const record of records) {
+        if (typeof record?.id !== "string") continue;
+        if (record.gone === true) {
+          sql.exec(
+            `DELETE FROM __wf_index WHERE id = ? AND updated_ms <= ?`,
+            record.id,
+            record.updatedMs,
+          );
+          continue;
+        }
+        // Two reports of one instance can arrive out of order. The newer
+        // one wins, whichever comes last.
+        sql.exec(
+          `INSERT INTO __wf_index
+             (id, status, created_ms, updated_ms, ended_ms, expires_ms, error)
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             status = excluded.status, created_ms = excluded.created_ms,
+             updated_ms = excluded.updated_ms, ended_ms = excluded.ended_ms,
+             expires_ms = excluded.expires_ms, error = excluded.error
+           WHERE excluded.updated_ms >= __wf_index.updated_ms`,
+          record.id,
+          String(record.status),
+          Number(record.createdMs),
+          Number(record.updatedMs),
+          record.endedMs ?? null,
+          record.expiresMs ?? null,
+          record.error ?? null,
+        );
+      }
+      // A terminal instance removes its own row when its retention ends.
+      // This is for the one whose last report was lost.
+      sql.exec(
+        `DELETE FROM __wf_index WHERE id IN (
+           SELECT id FROM __wf_index INDEXED BY __wf_index_expires
+            WHERE expires_ms IS NOT NULL AND expires_ms < ?
+            LIMIT 100)`,
+        now - 3600000,
+      );
+    });
+  }
+  _wfIndexCounts() {
+    const counts = {};
+    let total = 0;
+    for (const row of this._wfIndex().exec(
+      `SELECT status, COUNT(*) AS count FROM __wf_index GROUP BY status`,
+    ).toArray()) {
+      counts[row.status] = row.count;
+      total += row.count;
+    }
+    return { total, byStatus: counts };
+  }
+  _wfIndexList({ status, cursor, limit }) {
+    const size = limit ?? 50;
+    if (!Number.isInteger(size) || size < 1 || size > 200) {
+      throw __wfError("limit must be an integer from 1 through 200");
+    }
+    let before = [Number.MAX_SAFE_INTEGER, "\uffff"];
+    if (cursor !== undefined && cursor !== null) {
+      const cut = String(cursor).indexOf(":");
+      before = [Number(String(cursor).slice(0, cut)), String(cursor).slice(cut + 1)];
+      if (cut < 1 || !Number.isSafeInteger(before[0])) {
+        throw __wfError("invalid cursor");
+      }
+    }
+    const filtered = status !== undefined && status !== null;
+    const rows = this._wfIndex().exec(
+      `SELECT id, status, created_ms, updated_ms, ended_ms, error
+         FROM __wf_index
+        WHERE (created_ms, id) < (?, ?) ${filtered ? "AND status = ?" : ""}
+        ORDER BY created_ms DESC, id DESC
+        LIMIT ?`,
+      ...[before[0], before[1], ...(filtered ? [String(status)] : []), size + 1],
+    ).toArray();
+    const page = rows.slice(0, size);
+    const last = page[page.length - 1];
+    return {
+      instances: page.map((row) => ({
+        id: row.id,
+        status: row.status,
+        createdAt: row.created_ms,
+        updatedAt: row.updated_ms,
+        endedAt: row.ended_ms ?? null,
+        error: row.error ?? null,
+      })),
+      nextCursor: rows.length > size ? `${last.created_ms}:${last.id}` : null,
+    };
+  }
+  // One instance: its status, timings, error, and one page of its steps in
+  // the order they first ran. Params, the output and step results are left
+  // out unless `payloads` is set, and are cut at 4 KiB each then.
+  _wfDescribe({ after, limit, payloads }) {
+    const size = limit ?? 50;
+    if (!Number.isInteger(size) || size < 1 || size > 200) {
+      throw __wfError("limit must be an integer from 1 through 200");
+    }
+    const from = after ?? 0;
+    const meta = this._wfNote();
+    if (meta === undefined) return { exists: false };
+    const preview = (value) => {
+      if (value === undefined) return undefined;
+      let text;
+      try {
+        text = JSON.stringify(value);
+      } catch {
+        text = undefined;
+      }
+      if (text === undefined) return { unserializable: true };
+      return text.length > 4096
+        ? { truncated: true, json: text.slice(0, 4096) }
+        : { json: text };
+    };
+    const marker = __wfLedgerPrefix(meta.generation) + "step.";
+    const steps = [];
+    let scanned = 0;
+    let truncated = false;
+    for (const [key, record] of this._state.storage.kv.list({ prefix: marker })) {
+      scanned += 1;
+      if (scanned > __WF_DESCRIBE_SCAN) {
+        truncated = true;
+        break;
+      }
+      if (!Number.isInteger(record.ordinal)) continue;
+      const suffix = key.slice(marker.length);
+      const dot = suffix.indexOf(".");
+      steps.push({
+        ordinal: record.ordinal,
+        name: dot < 0 ? "" : suffix.slice(dot + 1),
+        count: dot < 0 ? 1 : Number(suffix.slice(0, dot)),
+        kind: record.kind,
+        status: record.status,
+        attempts: record.kind === "do"
+          ? (record.status === "running" ? (record.attempt ?? 0) + 1 : record.attempt ?? null)
+          : null,
+        startedAt: record.startedMs ?? null,
+        endedAt: record.endedMs ?? null,
+        // A sleep or an event wait ends at `deadline`; a retry runs at
+        // `nextAttemptAt`.
+        deadline: record.deadline ?? null,
+        nextAttemptAt: record.status === "retrying" ? record.nextAt ?? null : null,
+        eventType: record.kind === "event" ? record.type ?? null : null,
+        error: record.error ?? record.lastError ?? null,
+        ...(payloads === true && record.status === "completed"
+          ? { output: preview(record.value) }
+          : {}),
+      });
+    }
+    steps.sort((left, right) => left.ordinal - right.ordinal);
+    const page = steps.filter((step) => step.ordinal > from).slice(0, size);
+    const more = steps.filter((step) => step.ordinal > from).length > size;
+    return {
+      exists: true,
+      workflow: meta.workflowName,
+      id: meta.instanceId,
+      status: meta.status,
+      createdAt: meta.createdMs,
+      endedAt: meta.endedMs ?? null,
+      pausedAt: meta.pausedMs ?? null,
+      expiresAt: meta.expiresMs ?? null,
+      error: meta.error ?? null,
+      node: __cell.node ?? null,
+      stepCount: steps.length,
+      stepsTruncated: truncated,
+      steps: page,
+      nextAfter: more ? page[page.length - 1].ordinal : null,
+      ...(payloads === true
+        ? { params: preview(meta.params), output: preview(meta.output) }
+        : {}),
+    };
+  }
+  // The operator protocol, behind the fleet authentication of `/runtime/`
+  // and the node's `/introspect/workflows` routes. `/do/` refuses the class.
+  async fetch(request) {
+    if (request.method !== "POST") {
+      return new Response("Workflow route not found", { status: 404 });
+    }
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return new Response("invalid Workflow request", { status: 400 });
+    }
+    try {
+      switch (body.op) {
+        case "describe":
+          return Response.json({ result: this._wfDescribe(body) });
+        case "index.counts":
+          return Response.json({ result: this._wfIndexCounts() });
+        case "index.list":
+          return Response.json({ result: this._wfIndexList(body) });
+        case "terminate":
+          await this.__wfTerminate();
+          break;
+        case "restart":
+          await this.__wfRestart(undefined);
+          break;
+        case "pause":
+          await this.__wfPause();
+          break;
+        case "resume":
+          await this.__wfResume();
+          break;
+        default:
+          return Response.json(
+            { error: `WORKFLOW_ERROR: unknown operation ${JSON.stringify(body.op)}` },
+            { status: 400 },
+          );
+      }
+      const meta = this._state.storage.kv.get("__wf.meta");
+      return Response.json({ result: { id: meta?.instanceId ?? null, status: meta?.status ?? null } });
+    } catch (error) {
+      const message = String(error?.message ?? error);
+      return Response.json(
+        { error: message },
+        { status: message.includes("does not exist") ? 404 : 400 },
+      );
+    }
+  }
   };
+  // Fork: each entry that can change the status reports it to the index
+  // when it is done, whether it returned or threw.
+  for (const name of [
+    "__wfCreate", "__wfPause", "__wfResume", "__wfRestart", "__wfTerminate",
+    "alarm",
+  ]) {
+    const inner = Cell.prototype[name];
+    Cell.prototype[name] = async function (...args) {
+      this._wfNote();
+      try {
+        return await inner.apply(this, args);
+      } finally {
+        await this._wfReport();
+      }
+    };
+  }
+  return Cell;
 })();
 __runtimeClass("__Workflow", __WorkflowCell);
 

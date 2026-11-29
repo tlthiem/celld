@@ -1,0 +1,26 @@
+{
+  "name": "fleet-ops",
+  "main": "index.js",
+  "compatibility_date": "2026-08-18",
+  "vars": { "VERSION": "v1" },
+  "durable_objects": { "bindings": [{ "name": "PROBE", "class_name": "Probe" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "fleet-ops", "database_id": "f1ee7000-0000-4000-8000-000000000002" }
+  ],
+  "queues": {
+    "producers": [{ "binding": "JOBS", "queue": "ops-jobs" }],
+    "consumers": [
+      {
+        "queue": "ops-jobs",
+        "max_batch_size": 5,
+        "max_batch_timeout": 1,
+        "max_retries": 1,
+        "retry_delay": 1,
+        "dead_letter_queue": "ops-jobs-dead"
+      }
+    ]
+  },
+  "workflows": [{ "binding": "PIPELINE", "name": "pipeline", "class_name": "Pipeline" }],
+  "triggers": { "crons": ["* * * * *", "0 0 1 1 *"] }
+}

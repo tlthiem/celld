@@ -5764,6 +5764,69 @@ impl State {
         self.cells.get(id).map(|cell| cell.generation)
     }
 
+    /// Fork: what this node knows about one cell it has seen, for the
+    /// introspection routes. Read-only.
+    pub fn cell_view(&self, id: &str) -> Option<CellView> {
+        self.cells.get(id).map(|cell| self.view_of(id, cell))
+    }
+
+    /// Fork: the cells of one class that this node holds (owns, or has in
+    /// memory), in scope order, after `after`. At most `limit` of them.
+    pub fn held_cells(&self, class: &str, after: Option<&str>, limit: usize) -> Vec<CellView> {
+        let prefix = format!("{class}:");
+        let start = match after {
+            Some(after) if after > prefix.as_str() => std::ops::Bound::Excluded(after.to_string()),
+            _ => std::ops::Bound::Included(prefix.clone()),
+        };
+        self.cells
+            .range((start, std::ops::Bound::Unbounded))
+            .take_while(|(id, _)| id.starts_with(&prefix))
+            .filter(|(_, cell)| cell.held_epoch.is_some())
+            .take(limit)
+            .map(|(id, cell)| self.view_of(id, cell))
+            .collect()
+    }
+
+    /// Fork: per class, how many cells this node owns and how many of them
+    /// are in memory.
+    pub fn class_census(&self) -> BTreeMap<String, ClassCensus> {
+        let mut classes: BTreeMap<String, ClassCensus> = BTreeMap::new();
+        for (id, cell) in &self.cells {
+            if cell.held_epoch.is_none() {
+                continue;
+            }
+            let class = id.split_once(':').map_or(id.as_str(), |(class, _)| class);
+            let entry = classes.entry(class.to_string()).or_default();
+            entry.owned += 1;
+            if matches!(
+                cell.phase,
+                Phase::Resident { .. } | Phase::EnsuringDurability { .. }
+            ) {
+                entry.resident += 1;
+            }
+        }
+        classes
+    }
+
+    fn view_of(&self, id: &str, cell: &Cell) -> CellView {
+        CellView {
+            id: id.to_string(),
+            phase: phase_name(&cell.phase),
+            epoch: cell.held_epoch,
+            generation: cell.generation,
+            alarm_at_ms: match cell.alarm {
+                Some(AlarmState::Armed { at_ms, .. } | AlarmState::Firing { at_ms, .. }) => {
+                    Some(at_ms)
+                }
+                None => None,
+            },
+            idle_ms: self.now_mono_ms.saturating_sub(cell.last_used_mono_ms),
+            websockets: cell.websockets.len(),
+            active_requests: self.active_cells.get(id).copied().unwrap_or(0),
+            local_requests: cell.local_request_count,
+        }
+    }
+
     /// The generation the node serves, as last announced.
     pub fn current_generation(&self) -> u64 {
         self.current_generation
