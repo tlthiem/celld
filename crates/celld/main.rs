@@ -4556,17 +4556,26 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // cell needs. Test both contracts here before the node serves.
             fleet::probe_storage_before_serving(&client, settings.control_plane).await?;
             let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
-            // Fork: both listeners are bound by now. While the node waits for
-            // its first deployment it answers on them, instead of leaving
-            // every connection in the listen queue (`main/standby.rs`).
+            // Fork: both listeners are bound by now. A node that finds no
+            // deployment answers on them while it waits for the first one,
+            // instead of leaving every connection in the listen queue
+            // (`main/standby.rs`). A node that finds one does not: the
+            // connections that arrive while it starts wait in the queue for
+            // the deployment they are meant for, as before.
             if settings.control_plane {
-                standby::serve_until(
-                    &listener,
-                    &internal_listener,
-                    celld::control_plane::wait_for_initial_deployment(&client),
-                )
-                .await?;
+                if celld::control_plane::initial_deployment_exists(&client).await? {
+                    celld::control_plane::wait_for_initial_deployment(&client).await?;
+                } else {
+                    standby::serve_until(
+                        &listener,
+                        &internal_listener,
+                        celld::control_plane::wait_for_initial_deployment(&client),
+                    )
+                    .await?;
+                }
                 deploy_agent = Some(client.clone());
+            } else if fleet::deployment_pointer_exists(&client).await? {
+                fleet::wait_for_deployment_pointer(&client).await?;
             } else {
                 // A self-hosted node can start before its first `celld
                 // deploy`; wait for the pointer instead of exiting, or

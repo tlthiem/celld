@@ -395,7 +395,10 @@ true`. Every answer closes its connection, so none of them lives into
 normal operation. At most 1024 connections are served at a time.
 
 **Not changed.** The wait itself, and what the node does when the
-deployment arrives: it serves it without a restart. SIGTERM ends a waiting
+deployment arrives: it serves it without a restart. A node that finds a
+deployment when it starts does not answer early: the connections that
+arrive while it builds wait in the listen queue and are served by the
+deployment, which is what lets a restart under load answer every request. SIGTERM ends a waiting
 node at once, as before. The peer listener is not served during the wait;
 no peer dials a node without a lease.
 

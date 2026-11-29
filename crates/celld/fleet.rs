@@ -740,6 +740,12 @@ pub async fn load_current_worker(
 /// authority, so the node waits for it and then serves it, with no
 /// operator restart. A bucket or transport error still returns `Err`, so
 /// a misconfigured bucket fails the boot rather than waiting forever.
+/// Fork: whether the fleet-wide pointer exists now, so the caller knows
+/// whether `wait_for_deployment_pointer` will wait.
+pub async fn deployment_pointer_exists(bucket: &Bucket) -> anyhow::Result<bool> {
+    Ok(bucket.get(CURRENT_POINTER_KEY).await?.is_some())
+}
+
 pub async fn wait_for_deployment_pointer(bucket: &Bucket) -> anyhow::Result<()> {
     let mut waited = false;
     loop {
