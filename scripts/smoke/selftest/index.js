@@ -1,6 +1,8 @@
 // Runtime self-test for scripts/smoke.sh. Each check exercises a native
 // dependency of celld through the Workers API and compares against a fixed
 // vector where one exists. GET /run returns {"ok":true} or the failures.
+import { EmailMessage } from "cloudflare:email";
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 const hex = (buf) =>
@@ -124,6 +126,31 @@ const checks = {
   async urlPattern() {
     const match = new URLPattern({ pathname: "/users/:id" }).exec("https://example.com/users/42");
     return match?.pathname.groups.id === "42";
+  },
+  // `cloudflare:email` exports Cloudflare's EmailMessage: an envelope and
+  // the raw message, read-only. celld sends nothing; a binding takes it.
+  async emailMessage() {
+    const raw = "From: a@example.com\r\nTo: b@example.com\r\nSubject: hi\r\n\r\nbody";
+    const message = new EmailMessage("a@example.com", "b@example.com", raw);
+    const stream = new Response(raw).body;
+    const streamed = new EmailMessage("a@example.com", "b@example.com", stream);
+    let readOnly = false;
+    try {
+      message.from = "changed@example.com";
+    } catch (error) {
+      readOnly = error instanceof TypeError;
+    }
+    let refused = false;
+    try {
+      new EmailMessage("a@example.com", "b@example.com");
+    } catch (error) {
+      refused = error instanceof TypeError;
+    }
+    const dynamic = await import("cloudflare:email");
+    return message instanceof EmailMessage && message.from === "a@example.com" &&
+      message.to === "b@example.com" && message.raw === raw && streamed.raw === stream &&
+      (await new Response(streamed.raw).text()) === raw && readOnly && refused &&
+      dynamic.EmailMessage === EmailMessage;
   },
   async textDecoder() {
     return new TextDecoder("windows-1252").decode(new Uint8Array([0x80, 0xe9])) === "€é";

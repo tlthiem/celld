@@ -9966,6 +9966,33 @@ class NonRetryableError extends Error {
 }
 // Backing object for the `cloudflare:workflows` builtin module.
 __celld.__cfWorkflows = { NonRetryableError };
+// Fork: `cloudflare:email`. The class is Cloudflare's: a value that carries
+// an envelope and the raw message to whatever sends it. celld sends no
+// mail; a platform binding takes the object and reads its three members.
+class EmailMessage {
+  #from; #to; #raw;
+  constructor(from, to, raw) {
+    if (arguments.length < 3) {
+      throw new TypeError(
+        "Failed to construct 'EmailMessage': 3 arguments required, but only " +
+          arguments.length + " present.",
+      );
+    }
+    if (typeof raw !== "string" && !(raw instanceof ReadableStream)) {
+      throw new TypeError(
+        "Failed to construct 'EmailMessage': parameter 3 is not of type " +
+          "'ReadableStream or string'.",
+      );
+    }
+    this.#from = String(from);
+    this.#to = String(to);
+    this.#raw = raw;
+  }
+  get from() { return this.#from; }
+  get to() { return this.#to; }
+  get raw() { return this.#raw; }
+}
+__celld.__cfEmail = { EmailMessage };
 // `celld:python`, imported only by the Python Worker bundle.
 __celld.__pythonHost = {
   condemnIsolate: (reason) => __isolate_condemn(String(reason)),
