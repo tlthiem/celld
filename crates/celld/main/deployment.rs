@@ -426,3 +426,135 @@ pub(super) async fn handle(request: Request<Incoming>, app: AppHandle, path: &st
         ),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.append(
+                hyper::header::HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                hyper::header::HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        map
+    }
+
+    fn canary(key_header: Option<&str>, key_cookie: Option<&str>) -> CanaryPointer {
+        CanaryPointer {
+            version: "bbbb".into(),
+            prefix: "deploy/app/bbbb".into(),
+            percent: 10.0,
+            key_header: key_header.map(str::to_string),
+            key_cookie: key_cookie.map(str::to_string),
+            started_ms: 0,
+            updated_ms: 0,
+        }
+    }
+
+    fn key(pairs: &[(&str, &str)], canary: &CanaryPointer, remote: Option<&str>) -> Option<String> {
+        sticky_key(
+            &headers(pairs),
+            canary,
+            remote.map(|address| address.parse().unwrap()),
+        )
+        .map(|key| String::from_utf8(key).unwrap())
+    }
+
+    #[test]
+    fn a_request_names_its_version_in_either_header() {
+        let named = |pairs: &[(&str, &str)]| requested_version(&headers(pairs), "app");
+        assert_eq!(named(&[]), None);
+        assert_eq!(
+            named(&[("x-celld-version", "canary")]).as_deref(),
+            Some("canary")
+        );
+        assert_eq!(
+            named(&[(
+                "cloudflare-workers-version-overrides",
+                r#"other="1111", app="bbbb""#
+            )])
+            .as_deref(),
+            Some("bbbb")
+        );
+        // Another Worker's version says nothing about this one.
+        assert_eq!(
+            named(&[("cloudflare-workers-version-overrides", r#"other="1111""#)]),
+            None
+        );
+        // celld's own header wins.
+        assert_eq!(
+            named(&[
+                ("cloudflare-workers-version-overrides", r#"app="bbbb""#),
+                ("x-celld-version", "stable"),
+            ])
+            .as_deref(),
+            Some("stable")
+        );
+    }
+
+    #[test]
+    fn the_sticky_key_is_the_most_explicit_one_the_request_has() {
+        let plain = canary(None, None);
+        let named = canary(Some("x-user"), Some("session"));
+        let all = [
+            ("x-celld-version-key", "explicit"),
+            ("x-user", "user-7"),
+            ("cookie", "theme=dark; session=abc"),
+            ("x-forwarded-for", "203.0.113.9, 10.0.0.1"),
+        ];
+        assert_eq!(
+            key(&all, &named, Some("198.51.100.4")).as_deref(),
+            Some("explicit")
+        );
+        assert_eq!(
+            key(&all[1..], &named, Some("198.51.100.4")).as_deref(),
+            Some("user-7")
+        );
+        assert_eq!(
+            key(&all[2..], &named, Some("198.51.100.4")).as_deref(),
+            Some("abc")
+        );
+        assert_eq!(
+            key(&all[3..], &named, Some("198.51.100.4")).as_deref(),
+            Some("203.0.113.9")
+        );
+        assert_eq!(
+            key(&[], &named, Some("198.51.100.4")).as_deref(),
+            Some("198.51.100.4")
+        );
+        // A header or a cookie counts only when the deployment names it.
+        assert_eq!(key(&all[1..], &plain, None).as_deref(), Some("203.0.113.9"));
+        assert_eq!(
+            key(&[("cloudflare-workers-version-key", "cf")], &plain, None).as_deref(),
+            Some("cf")
+        );
+    }
+
+    #[test]
+    fn a_proxy_on_the_same_host_is_no_key() {
+        let plain = canary(None, None);
+        assert_eq!(key(&[], &plain, Some("127.0.0.1")), None);
+        assert_eq!(key(&[], &plain, Some("::1")), None);
+        assert_eq!(key(&[], &plain, None), None);
+        assert_eq!(
+            key(&[("x-forwarded-for", " ")], &plain, Some("127.0.0.1")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_cookie_is_found_among_the_others() {
+        let found = |value: &str, name: &str| {
+            cookie(&headers(&[("cookie", value)]), name).map(str::to_string)
+        };
+        assert_eq!(
+            found("a=1; session=xyz; b=2", "session").as_deref(),
+            Some("xyz")
+        );
+        assert_eq!(found("session=", "session"), None);
+        assert_eq!(found("mysession=1", "session"), None);
+    }
+}

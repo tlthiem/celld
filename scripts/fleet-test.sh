@@ -15,6 +15,12 @@
 #   scripts/fleet-test.sh upgrade   rolling upgrade under load: upstream
 #                                   v0.6.3 -> 0.6.3-fc.1 -> this build, then
 #                                   the peer listener enabled node by node
+#   scripts/fleet-test.sh ops       three nodes: the /introspect/ routes
+#                                   against real cron, queue, workflow and
+#                                   Durable Object activity, then a gradual
+#                                   deployment under load: a canary at 10%, a
+#                                   restart of every node, 50%, the
+#                                   promotion, and a second canary aborted
 #
 # Environment:
 #   CELLD             this build (default: target/lab/celld)
@@ -25,9 +31,12 @@
 #   FLEET_TEST_DIR    work directory with data and logs (default: a new
 #                     temporary directory; it is kept)
 #   FLEET_TEST_PORT_BASE  first of 60 local ports (default: 19200)
-#   FLEET_TEST_ONLY   mesh only: a comma list of tls, hostile, certs,
+#   FLEET_TEST_ONLY   mesh: a comma list of tls, hostile, certs,
 #                     balance, drain, sockets, reads, restart, spread, loss,
-#                     tunnel
+#                     tunnel. ops: introspect, gradual
+#   CELLD_PREVIOUS    ops only, optional: a binary of the previous release.
+#                     One node of it joins during a canary and must serve
+#                     the stable version
 #
 # Needs Node.js 22 or later. The run takes about five minutes per mode. The
 # test stops processes with SIGSTOP and SIGKILL, so it runs on one machine

@@ -287,6 +287,19 @@ so the command prints at most 1000 and reports on stderr that more exist.
 Pass `--after SCOPE` to continue from the last instance printed, or `--all`
 to read the whole listing.
 
+A node's internal listener answers what the fleet runs besides HTTP:
+`GET /introspect/cron`, `/introspect/queues`, `/introspect/workflows` and
+`/introspect/durable-objects` report cron runs, queue backlogs, workflow
+instances and Durable Object instances as JSON, and a signed `POST` runs a
+trigger, pauses or redrives a queue, or terminates a workflow instance. See
+[See what the fleet runs besides HTTP](docs/README.md#see-what-the-fleet-runs-besides-http).
+
+`celld deploy --canary 10` deploys a version to a tenth of the requests and
+of the Durable Object instances, beside the version that serves.
+`celld deployment canary 50`, `promote` and `abort` move it, and
+`GET /deployment` on a node reports requests, errors and latency by version.
+See [Deploy to a share of the traffic](docs/README.md#deploy-to-a-share-of-the-traffic).
+
 `celld d1` runs SQL and migrations against a deployed D1 database. It finds a
 node through the same node leases, and that node sends the work to the node
 that owns the database:

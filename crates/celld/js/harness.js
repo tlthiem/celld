@@ -8228,6 +8228,10 @@ const __WF_STALL_GRACE_MS = 60000;
 // Fork: how long an instance waits for the workflow index to take a status
 // report, and how many ledger records one description reads.
 const __WF_INDEX_WAIT_MS = 2000;
+// A drive that runs longer than this is reported as running, and a report
+// that has not finished after the other is given up for a new one.
+const __WF_INDEX_RUNNING_MS = 1000;
+const __WF_INDEX_ABANDON_MS = 15000;
 const __WF_DESCRIBE_SCAN = 5000;
 const __WF_UNITS = {
   second: 1000,
@@ -9496,9 +9500,13 @@ const __WorkflowCell = (() => {
     ) {
       return;
     }
-    // Fork: not awaited. A step can run for minutes, and the index should
-    // say so before it ends.
-    this._wfReport();
+    // Fork: a drive that is still running after a moment says so in the
+    // index. A short one reports only where it ended, and nothing at all
+    // when that is where the index already has it.
+    this._wfRunningTimer = setTimeout(() => {
+      this._wfRunningTimer = undefined;
+      this._wfReport();
+    }, __WF_INDEX_RUNNING_MS);
     const step = __wfMakeStep(driver);
     const event = {
       payload: meta.params,
@@ -9628,19 +9636,27 @@ const __WorkflowCell = (() => {
   // Report the status as it is now. One report is in flight at a time and
   // each reads the ledger when it is sent, so the index hears of the states
   // in the order they happened and the last one it hears is the newest.
+  // The caller waits for it, at most `__WF_INDEX_WAIT_MS`: work that an
+  // event leaves behind can stay unfinished, so the event holds on to it.
   async _wfReport() {
     this._wfDirty = true;
-    if (this._wfFlushing === undefined) {
+    const now = Date.now();
+    // A flush that outlived its event may never finish. A later report
+    // takes over from it; the stamp of each record keeps the order.
+    if (this._wfFlushing === undefined ||
+        now - this._wfFlushStarted > __WF_INDEX_ABANDON_MS) {
+      const token = this._wfFlushToken = {};
+      this._wfFlushStarted = now;
       this._wfFlushing = (async () => {
         try {
-          while (this._wfDirty) {
+          while (this._wfDirty && this._wfFlushToken === token) {
             this._wfDirty = false;
             await this._wfSendStatus();
           }
         } catch {
           // The index is advisory. The next report sends the state again.
         } finally {
-          this._wfFlushing = undefined;
+          if (this._wfFlushToken === token) this._wfFlushing = undefined;
         }
       })();
     }
@@ -9939,10 +9955,11 @@ const __WorkflowCell = (() => {
   }
   };
   // Fork: each entry that can change the status reports it to the index
-  // when it is done, whether it returned or threw.
+  // when it is done, whether it returned or threw. `__wfCreate` is not one
+  // of them: the alarm it arms runs at once and reports, and `create()`
+  // does not wait for the index.
   for (const name of [
-    "__wfCreate", "__wfPause", "__wfResume", "__wfRestart", "__wfTerminate",
-    "alarm",
+    "__wfPause", "__wfResume", "__wfRestart", "__wfTerminate", "alarm",
   ]) {
     const inner = Cell.prototype[name];
     Cell.prototype[name] = async function (...args) {
@@ -9950,6 +9967,10 @@ const __WorkflowCell = (() => {
       try {
         return await inner.apply(this, args);
       } finally {
+        if (name === "alarm" && this._wfRunningTimer !== undefined) {
+          clearTimeout(this._wfRunningTimer);
+          this._wfRunningTimer = undefined;
+        }
         await this._wfReport();
       }
     };

@@ -101,6 +101,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Install](#install)
 - [Configure object storage](#configure-object-storage)
 - [Deploy an application](#deploy-an-application)
+- [Deploy to a share of the traffic](#deploy-to-a-share-of-the-traffic)
 - [Develop an application locally](#develop-an-application-locally)
 - [Operate D1, KV, and R2](#operate-d1-kv-and-r2)
 - [Start a node](#start-a-node)
@@ -112,6 +113,7 @@ the waker role, and it wakes only the cells whose owner node has stopped.
 - [Diagnose a fleet](#diagnose-a-fleet)
 - [Change log levels on a running node](#change-log-levels-on-a-running-node)
 - [List Durable Objects](#list-durable-objects)
+- [See what the fleet runs besides HTTP](#see-what-the-fleet-runs-besides-http)
 - [Hot-cell overload](#hot-cell-overload)
 - [Environment variables](#environment-variables)
 - [Services](#services)
@@ -260,7 +262,8 @@ deployment.
 A running node does not restart for a new deployment. Each node reads
 `deploy/current.json` every `CELLD_DEPLOY_POLL_S` seconds (default 30) and
 adopts a new deployment in place. `POST /reload` on the internal listener
-adopts it now, and also rebuilds an unchanged deployment. A request that
+adopts it now, and also rebuilds an unchanged deployment;
+`POST /reload?soft=1` adopts it now and leaves an unchanged one alone. A request that
 started on the previous deployment finishes on it. A deployment that does
 not build leaves the current one serving, and the node reports the error
 in its log and in the `/reload` response.
@@ -284,6 +287,114 @@ with code 1012, as Cloudflare does. During the move, a request on one
 deployment can call a Durable Object on the other, so two adjacent
 versions must accept each other's calls. `/state` reports the deployment
 of each resident object.
+
+## Deploy to a share of the traffic
+
+A gradual deployment serves two versions at once: the stable one, and a
+canary that gets a share of the requests and of the Durable Object
+instances. You watch the canary, then raise its share, promote it, or
+abort it.
+
+```sh
+celld deploy . --canary 10 --bucket "$CELLD_BUCKET"   # upload, 10% canary
+celld deployment status --bucket "$CELLD_BUCKET"
+celld deployment canary 50 --bucket "$CELLD_BUCKET"   # move the share
+celld deployment promote --bucket "$CELLD_BUCKET"     # the canary serves 100%
+celld deployment abort --bucket "$CELLD_BUCKET"       # or: back to the stable version
+```
+
+`deploy/current.json` then names both versions and the share. Every node
+builds both and derives the same split from the pointer, so the fleet
+agrees without a message. A node follows the pointer at its next poll
+(`CELLD_DEPLOY_POLL_S`), or at once at `POST /reload?soft=1` on its
+internal listener, which builds only what changed. (`POST /reload` without
+`soft=1` rebuilds both versions and restarts every resident object.) A plain `celld deploy` writes
+a pointer without a canary: it ends a gradual deployment in favour of the
+version it deploys. `--canary 0` uploads a version that serves only the
+requests that name it.
+
+### Which version serves a request
+
+A request key is hashed to one of 10,000 buckets, and a bucket below the
+share runs the canary. The key is the first of:
+
+1. the request header `x-celld-version-key` (or Cloudflare's
+   `Cloudflare-Workers-Version-Key`),
+2. the header named with `--key-header`, then the cookie named with
+   `--key-cookie`,
+3. the first address in `X-Forwarded-For`,
+4. the address of the connection, unless it is a loopback address.
+
+One key stays on one version on every node, and it keeps the canary when
+the share grows. A request with no key is split by a draw, so the share
+holds but the client is not sticky: behind a proxy on the same host, send
+a key header or `X-Forwarded-For`.
+
+A request can name its version: `x-celld-version: canary`, `stable`, or a
+version id (Cloudflare's `Cloudflare-Workers-Version-Overrides:
+<script>="<id>"` works too). A version the node does not serve is ignored.
+While two versions serve, each answer carries `x-celld-version` with the
+version that produced it. Any client can send these headers; strip them
+at your proxy if a client must not choose.
+
+The static assets of a request come from the same version as its Worker.
+
+### Which version runs a Durable Object
+
+An instance runs one version at a time. Its scope is hashed like a request
+key, so the share of instances on the canary matches the share of
+requests, and every node makes the same choice for an instance whichever
+node owns it. The Worker that calls an object can run the other version,
+as during any deployment: two adjacent versions must accept each other's
+calls.
+
+When the share moves, or the canary is promoted or aborted, an instance
+whose version changes restarts its runtime in place, exactly as a
+deployment moves it: at a safe point, after `CELLD_DEPLOY_QUIESCE_MS` or
+`CELLD_DEPLOY_MAX_AGE_S` by the same rules, with its storage and its
+hibernatable WebSockets kept. Its ownership record and its epoch do not
+change. An instance that stays on its version is not touched.
+
+Workflow instances are split like Durable Objects. The cells that both
+versions share run the stable version until the promotion: a D1 database,
+a KV namespace, a queue (so `queue()` handlers run the stable version),
+and the cron schedule (so `scheduled()` does). A class that only one
+version has runs on that version.
+
+### What a canary cannot protect
+
+- **Storage is shared.** Both versions read and write the same D1
+  databases, KV namespaces, R2 buckets and queues, and a Durable Object
+  keeps its storage when it changes version. A D1 migration, or a schema
+  change an object makes to its own storage, is applied once and seen by
+  both versions, and an abort does not undo it. Make a schema change that
+  both versions can run on, deploy it first, and remove the old shape
+  after the promotion.
+- A canary's `queue()` and `scheduled()` handlers do not run before the
+  promotion, so they are not tested by it.
+- A canary cannot change `containers`; celld refuses to build it.
+- Every node must run 0.6.3-fc.6 or later. An older node ignores the
+  canary and serves the stable version to every request and object it has.
+- The counters below cover public requests. Calls to a Durable Object,
+  alarms and Workflow steps are not counted by version.
+
+### Watch it
+
+`GET /deployment` on a node's internal listener reports the pointer, what
+the node serves, whether it is in step (`inSync`), its Durable Objects in
+memory by version, and for each version the public requests it answered
+since it started: `requests`, `errors` (status 500 and above), `status`
+by class, and `latencyMs`, a histogram of the time to the response head
+(`bounds` in milliseconds, one more `counts` entry for the slower rest).
+The counters are per node: add them up, bucket by bucket.
+
+`POST /deployment/canary` with `{"percent": 25}` (and `"version"` to
+start one, `"keyHeader"`, `"keyCookie"`), `POST /deployment/promote` and
+`POST /deployment/abort` make the same moves as the CLI. They change what
+the fleet runs, so they need the fleet signature of `/runtime/` and
+`write=1` in the query. Each writes the pointer with one conditional
+write, so two operators cannot both win, and answers when the node itself
+has followed.
 
 ## Develop an application locally
 
@@ -680,6 +791,7 @@ A node with a region label or a peer listener also writes `region`,
 | `libc_malloc` | Linux only: `in_use_bytes` and `free_bytes` of the C allocator that SQLite and V8 use |
 | `mesh` | `region`: the region label. `peer_listener`: the advertised address and the key fingerprint. `durability_spread`: `setting`, `effective` (`any` or `region`), the `ensemble` with the region of each follower, `waiting_for_outside_follower`, and `fleet_proofs`, the batches acknowledged on follower disks. `tls_peers`: the nodes that publish a peer listener. `peer_tls`: counters of refused clients and certificates |
 | `waits` | Waits of calls that this node forwards to the owner of a cell. `route_over_1s`: requests that waited more than a second for a route, each with a `route_wait_slow` log line that names the transition of the cell. `tunnel_over_1s`, `tunnel_timed_out`: tunnel establishments that took more than a second, and the ones abandoned after 4 seconds and tried again. `owner_answer_over_1s`: calls whose owner took more than a second to answer (`peer_answer_slow`). `tunnel_probes`, `tunnel_probes_failed`: idle tunnels that were asked whether their path still works, and the ones that did not answer and were replaced (`peer_tunnel_dead`). `reads_resent`: read-only D1 and KV calls sent again after their owner was lost in flight. `tunnels_established`: tunnels opened. `handler_idle_over_1s`, `handler_idle_expired`: Worker requests that waited more than a second for a promise that only another request of their isolate can settle (`handler_wait_slow`), and the ones that failed at `CELLD_HANDLER_IDLE_MS` (`handler_wait_expired`). `gate_over_1s`: answers held more than a second for the durability proof of a write (`output_gate_slow`). `owner_wait_over_1s`: forwarded calls that spent more than a second between attempts, because the owner record named a peer that refused them (`remote_owner_wait_slow`). `public_over_deadline`: public requests without a response head after `CELLD_OPERATION_DEADLINE_MS`, whatever held them (`public_request_slow`) |
+| `deployment.canary` | The canary of a gradual deployment that this node serves beside `deployment.version`: `version`, `generation`, `percent`, `isolates`. `null` without one |
 | `deployment.isolates`, `deployment.draining` | Per Worker script (`cells`, `stateless`, `services`): `live`, `live_empty`, `retiring`, `freed`, `heap_bytes`, `external_bytes` |
 
 A `live_empty` count that persists for more than 30 seconds means that
@@ -987,6 +1099,49 @@ positive `CELLD_LTX_RETENTION_SECS` deletes, with that grace instead of
 activation has a write and, if paged, after its local file is complete.
 With `CELLD_LTX_COMPACTION=0`, a cell on a fleet node waits for a handoff
 snapshot. One pass deletes at most 64 epochs of a cell.
+
+## See what the fleet runs besides HTTP
+
+`/introspect/` on the internal listener answers in JSON what the
+deployment's cron triggers, queues, workflows and Durable Objects are
+doing. `GET /introspect` lists the routes.
+
+| Route | Answer |
+| --- | --- |
+| `GET /introspect/cron` | Each trigger with its next run and its last run (time, outcome, duration, node), and the last 50 runs |
+| `GET /introspect/queues`, `/queues/<queue>` | Backlog, oldest message, waiting, delayed and in-flight messages, consumer settings, counters, the dead-letter queue and its size |
+| `GET /introspect/workflows` | Each workflow with its instances by status |
+| `GET /introspect/workflows/<workflow>/instances` | Instances, newest first, `?status=` |
+| `GET /introspect/workflows/<workflow>/instances/<id>` | One instance: status, times, error, and its steps |
+| `GET /introspect/durable-objects` | Each class with the fleet's instance count and this node's owned and resident instances |
+| `GET /introspect/durable-objects/<class>/instances`, `/instances/<id>` | Instances with their owner and epoch; from the owner also state, alarm, last activity and size |
+| `GET /introspect/durable-objects/<class>/held` | The instances this node owns |
+
+Every answer has a `scope`: `fleet` holds whichever node you ask, `node`
+is this node's part. Listings take `?limit=` (50 by default, 200 at most)
+and `?cursor=`, and one page makes a bounded number of cell calls and
+bucket requests. The fleet's instance count reads at most 10,000 keys of a
+class and is kept for 30 seconds.
+
+A `GET` has no request authentication, like `/state`, and returns names,
+counts, times and error messages: no message body, workflow parameter or
+step result.
+
+A `POST` is an operator action and changes application data, so it needs
+the fleet signature that `/runtime/` needs, and `write=1` in the query:
+
+| Route | Action |
+| --- | --- |
+| `POST /introspect/cron/trigger` with `{"cron": "<expression>"}` | Run that trigger's `scheduled` handler now |
+| `POST /introspect/queues/<queue>/pause`, `/resume` | Stop and start delivery |
+| `POST /introspect/queues/<queue>/purge` | Delete every message |
+| `POST /introspect/queues/<queue>/redrive` with `{"limit": 100}` | On a dead-letter queue: send messages back to the queue they came from |
+| `POST /introspect/workflows/<workflow>/instances/<id>/pause`, `/resume`, `/restart`, `/terminate` | The binding's instance methods |
+
+The workflow listings come from an index that each instance reports its
+status to. An instance created before 0.6.3-fc.6 appears when it next
+runs, and a report lost with a node is sent again then; the route for one
+instance always reads the instance itself.
 
 ## Hot-cell overload
 

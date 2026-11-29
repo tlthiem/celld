@@ -1968,6 +1968,16 @@ impl AppHandle {
                 "version": generation.version(),
                 "prefix": generation.prefix(),
                 "generation": generation.id(),
+                // Fork: the canary of a gradual deployment this node serves
+                // beside the version above, with its share in percent.
+                "canary": runtime.canary().map(|canary| {
+                    serde_json::json!({
+                        "version": canary.generation.version(),
+                        "generation": canary.generation.id(),
+                        "percent": canary.pointer.percent,
+                        "isolates": canary.generation.isolate_census(),
+                    })
+                }),
                 "draining": runtime
                     .draining_generations()
                     .into_iter()

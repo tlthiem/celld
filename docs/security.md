@@ -183,6 +183,12 @@ response formats. These routes do not authenticate the caller:
 - `/do/<ID>` sends a direct request to an ordinary Durable Object.
 - `POST /shutdown` starts a graceful ownership handoff. `handoff=preserve`
   prepares a same-node reload.
+- `GET /introspect/...` reports cron triggers, queues, workflows and
+  Durable Objects, and `GET /deployment` the split of a gradual deployment:
+  names, counts, times and error messages, never a message body or a
+  workflow value. A `POST` under either path changes application data or
+  what the fleet runs, so it carries the fleet HMAC like `/runtime/` and
+  needs `write=1`.
 - `GET /log-level` reports the log filter and the console level, and
   `POST /log-level` replaces them. A filter at `debug` or `trace` writes
   more of the node's activity to its log, so the route belongs on the
@@ -190,7 +196,14 @@ response formats. These routes do not authenticate the caller:
 
 `/do/<ID>` refuses every reserved runtime class, such as D1, Workflows, KV,
 and Queues, because their protocols can access application data. Use the
-HMAC-authenticated `/runtime/<SCOPE>` route for these classes.
+HMAC-authenticated `/runtime/<SCOPE>` route for these classes. It also
+refuses the cron schedule of a script, which can run the `scheduled`
+handler; use `/introspect/cron`.
+
+A request to the public listener can name the version of a gradual
+deployment that serves it (`x-celld-version`) and the key that keeps it on
+one version (`x-celld-version-key`). Remove both headers in the proxy when
+a client must not choose.
 
 `/peer/probe` returns a signed diagnostic response. Do not call the other
 reserved peer paths directly.

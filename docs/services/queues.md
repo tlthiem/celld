@@ -66,9 +66,11 @@ adds no exponential backoff to a retry. Compute the delay from
 - A queue owner accepts at most 256 concurrent producer calls. It refuses an
   additional call, which the producer can retry.
 - celld retains a message for four days. This period is not configurable.
-- Pull consumers, the Queues HTTP API, dashboard controls, manual consumer
-  attachment, R2 event notifications, and Queue event subscriptions are
-  unavailable.
+- Pull consumers, the Queues HTTP API, manual consumer attachment, R2 event
+  notifications, and Queue event subscriptions are unavailable. `celld
+  queue` and the node's `/introspect/queues` routes inspect a queue (backlog,
+  oldest message, in-flight and delayed messages, delivery, retry and
+  dead-letter counters) and pause, resume, purge and redrive it.
 
 The [Cloudflare compatibility](../cloudflare-compat.md#services) page lists the
 runtime APIs and the unsupported services.

@@ -498,3 +498,84 @@ impl crate::cli_output::Record for PointerRow {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_request_lands_in_the_first_bucket_that_holds_it() {
+        let stats = VersionStats::default();
+        stats.record(200, Duration::from_micros(300));
+        stats.record(204, Duration::from_millis(1));
+        stats.record(404, Duration::from_millis(3));
+        stats.record(503, Duration::from_millis(250));
+        stats.record(500, Duration::from_secs(90));
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.requests, 5);
+        assert_eq!(snapshot.errors, 2);
+        assert_eq!(snapshot.status.s2xx, 2);
+        assert_eq!(snapshot.status.s4xx, 1);
+        assert_eq!(snapshot.status.s5xx, 2);
+        let counts = &snapshot.latency_ms.counts;
+        assert_eq!(counts.len(), LATENCY_BOUNDS_MS.len() + 1);
+        // 0 ms and 1 ms: at most 1 ms. 3 ms: at most 5. 250 ms: at most 500.
+        assert_eq!(counts[0], 2);
+        assert_eq!(counts[2], 1);
+        assert_eq!(counts[8], 1);
+        // Slower than the last bound.
+        assert_eq!(counts[LATENCY_BOUNDS_MS.len()], 1);
+        assert_eq!(counts.iter().sum::<u64>(), snapshot.requests);
+        assert_eq!(snapshot.latency_ms.sum, 1 + 3 + 250 + 90_000);
+    }
+
+    #[test]
+    fn the_oldest_version_is_forgotten() {
+        for index in 0..VERSIONS_KEPT + 3 {
+            stats(&format!("forget-{index:02}")).record(200, Duration::ZERO);
+        }
+        let kept: Vec<String> = all_stats()
+            .into_iter()
+            .map(|(version, _)| version)
+            .filter(|version| version.starts_with("forget-"))
+            .collect();
+        assert!(kept.len() <= VERSIONS_KEPT);
+        assert!(kept.contains(&format!("forget-{:02}", VERSIONS_KEPT + 2)));
+        assert!(!kept.contains(&"forget-00".to_string()));
+    }
+
+    #[test]
+    fn a_sticky_key_name_is_a_header_or_cookie_token() {
+        for good in ["x-user-id", "session", "__Host-sid", "a.b"] {
+            assert!(valid_key_name(good), "{good}");
+        }
+        for bad in ["", "two words", "a=b", "semi;colon", &"x".repeat(129)] {
+            assert!(!valid_key_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_pointer_without_a_canary_reads_and_writes_as_before() {
+        let old = r#"{"script_name":"app","version":"aaaa","prefix":"deploy/app/aaaa","rollout":{"percent":100}}"#;
+        let pointer: DeployPointer = serde_json::from_str(old).unwrap();
+        assert!(pointer.canary.is_none());
+        assert!(!serde_json::to_string(&pointer).unwrap().contains("canary"));
+        // What a node before this release does with the member: it has no
+        // field for it, and serde skips what it does not know.
+        #[derive(serde::Deserialize)]
+        struct Before {
+            version: String,
+        }
+        let with = r#"{"script_name":"app","version":"aaaa","prefix":"deploy/app/aaaa","rollout":{"percent":100},
+            "canary":{"version":"bbbb","prefix":"deploy/app/bbbb","percent":12.5,"started_ms":1,"updated_ms":2}}"#;
+        assert_eq!(
+            serde_json::from_str::<Before>(with).unwrap().version,
+            "aaaa"
+        );
+        let pointer: DeployPointer = serde_json::from_str(with).unwrap();
+        let canary = pointer.canary.unwrap();
+        assert_eq!((canary.version.as_str(), canary.percent), ("bbbb", 12.5));
+        assert_eq!((canary.key_header, canary.key_cookie), (None, None));
+    }
+}

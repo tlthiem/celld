@@ -26,6 +26,9 @@ const env = {
 };
 const fleet = ["node-1", "node-2", "node-3"].map((name, index) => defineNode(name, index, { bin, bucket, env }));
 const only = new Set((process.env.FLEET_TEST_ONLY ?? "introspect,gradual").split(","));
+// Optional: a binary of the previous release, for the node that joins
+// during a canary without knowing what a canary is.
+const previous = process.env.CELLD_PREVIOUS;
 
 // ── Clients ────────────────────────────────────────────────────────────────
 
@@ -618,6 +621,15 @@ async function gradual() {
   section("gradual deployment: 50%");
   const moved = await act(fleet[1], "/deployment/canary?write=1", { percent: 50 });
   check("POST /deployment/canary moves the share", moved.status === 200 && moved.json.pointer.canary.percent === 50 && moved.json.pointer.canary.version === v2 && moved.json.pointer.canary.keyCookie === "session", `node-2: ${JSON.stringify(moved.json?.node)}`);
+  // The other two nodes are told to look now. Nothing is rebuilt: the
+  // stable version is reported unchanged, at the generation it had.
+  const followers = [];
+  for (const node of [fleet[0], fleet[2]]) {
+    const generation = (await ask(node, "/deployment")).json.serving.stable.generation;
+    const reply = await (await fetch(`${internal(node)}/reload?soft=1`, { method: "POST" })).json();
+    followers.push(reply.ok === true && reply.outcome === "unchanged" && reply.generation === generation && reply.canary?.percent === 50);
+  }
+  check("POST /reload?soft=1 makes a node follow the pointer at once, without a rebuild", followers.every(Boolean), `node-1 and node-3: ${followers.join(", ")}`);
   const atFifty = await inStep("the canary at 50%");
   const fifty = await measure("v2");
   check("50% of the keys get the canary", Math.abs(fifty.share - 50) <= 3 && fifty.unanswered === 0 && fifty.disagreements === 0, `${fifty.share.toFixed(2)}% of ${keys.length} keys`);
@@ -661,6 +673,33 @@ async function gradual() {
   const overlap = keys.filter((key) => ten.versions.get(key) === "v2" && twenty.versions.get(key) === "v3").length;
   check("it is not the same keys that go first again", overlap < [...ten.versions.values()].filter((version) => version === "v2").length * 0.5, `${overlap} keys were in the first tenth of both canaries`);
   const twentyLoad = await cellVersions();
+  if (previous) {
+    // A node of the previous release reads the same pointer. It does not
+    // know the canary member, so it serves the stable version to every
+    // request, also to one that names the canary.
+    const old = defineNode("node-old", 3, { bin: previous, bucket, env });
+    startNode(old);
+    await waitHealthy(old, 180);
+    const seenOnOld = new Set();
+    let onOld = 0;
+    await pool(300, 16, async (index) => {
+      const answer = await get(old, "/version", { "x-celld-version-key": keys[index] });
+      if (answer.status === 200) {
+        onOld++;
+        seenOnOld.add(answer.json.version);
+      }
+    });
+    const named = await get(old, "/version", { "x-celld-version": "canary" });
+    const oldState = await state(old);
+    check(
+      "a node of the previous release joins during the canary and serves the stable version",
+      onOld === 300 && [...seenOnOld].join() === "v2" && named.json.version === "v2" && oldState.deployment.version === v2,
+      `${celld(previous, ["--version"]).out.split("\n").find((line) => line.startsWith("celld "))}: ${onOld} of 300 keys answered by ${[...seenOnOld]}`,
+    );
+    signal(old, "SIGTERM");
+    await waitExit(old, 120);
+    await sleep(3000);
+  }
   const aborted = celld(bin, ["deployment", "abort", "--bucket", `s3://${bucket}`]);
   check("celld deployment abort removes the canary", aborted.code === 0 && aborted.out.includes(`${v2} at 100%`), aborted.out.split("\n").find((line) => line.includes("at 100%")));
   const afterAbort = await inStep("the stable version alone");

@@ -1299,12 +1299,12 @@ async fn internal_log_level(request: Request<Incoming>) -> HttpReply {
     log_level_response()
 }
 
-async fn internal_reload(app: AppHandle) -> HttpReply {
+async fn internal_reload(app: AppHandle, force: bool) -> HttpReply {
     let (reply, receive) = tokio::sync::oneshot::channel();
     let sent = app
         .reload
         .send(ReloadRequest {
-            force: true,
+            force,
             reply: Some(reply),
         })
         .is_ok();
@@ -3487,7 +3487,16 @@ async fn handle_internal(
         "/reload" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
-        "/reload" => internal_reload(app).await,
+        // Fork: `soft=1` looks at the pointer without the forced rebuild:
+        // the node follows a step of a gradual deployment at once, and
+        // what did not change keeps its isolates.
+        "/reload" => {
+            let soft = request
+                .uri()
+                .query()
+                .is_some_and(|query| query.split('&').any(|part| part == "soft=1"));
+            internal_reload(app, !soft).await
+        }
         "/rebalance/pause" | "/rebalance/resume" if request.method() != hyper::Method::POST => {
             response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed")
         }
