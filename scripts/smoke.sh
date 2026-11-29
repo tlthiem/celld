@@ -8,10 +8,12 @@
 #
 #   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
 #
-# CELLD_SMOKE_PORT is the public port (default 19876); the node without a
-# deployment also uses the next one. The first path defaults to target/lab/celld. With a second path, the test
+# The first path defaults to target/lab/celld. With a second path, the test
 # also checks an upgrade and a rollback: the previous binary writes state,
 # this binary reads and extends it, and the previous binary reads it again.
+#
+# CELLD_SMOKE_PORT is the port of the node (default 19876). The node
+# without a deployment also listens on the next one.
 #
 # Needs curl and esbuild (on PATH, or CELLD_ESBUILD). The WebSocket check
 # needs Node.js 22 or later and is skipped without it. The self-test makes
