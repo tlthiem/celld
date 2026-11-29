@@ -341,3 +341,20 @@ pub async fn cell_storage(bucket: &Bucket, scope: &str) -> anyhow::Result<CellSt
             .max(),
     })
 }
+
+/// The size of a cell's SQLite files on this node's disk, when it has
+/// them: the database and its write-ahead log.
+// An operator's read of two file sizes. It decides nothing, so it stays
+// outside the injected filesystem the storage paths go through.
+#[allow(clippy::disallowed_methods)]
+pub fn local_storage_bytes(
+    runtime: &crate::cell_runtime::CellRuntime,
+    cell: &str,
+    epoch: u64,
+) -> Option<u64> {
+    let database = runtime.db_path(cell, epoch);
+    let size = std::fs::metadata(&database).ok()?.len();
+    let mut wal = database.into_os_string();
+    wal.push("-wal");
+    Some(size + std::fs::metadata(wal).map_or(0, |meta| meta.len()))
+}

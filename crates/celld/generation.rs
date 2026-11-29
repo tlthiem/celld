@@ -136,6 +136,40 @@ impl DeploymentGraph {
     /// bodies in one process.
     pub async fn load(bucket: &Bucket, node: String) -> anyhow::Result<Self> {
         let primary = fleet::load_current_worker(bucket, node.clone()).await?;
+        Self::resolve(bucket, node, primary, false).await
+    }
+
+    /// Fork: the graph of a canary: a stored deployment of the fleet's
+    /// script, with the same dependencies resolved the same way.
+    ///
+    /// One difference. A queue's consumer attachment names one exact
+    /// deployment, and during a gradual deployment that is the stable one:
+    /// queue cells run the stable version until the canary is promoted, so
+    /// a batch is never handled by the canary. The canary's own consumer
+    /// declarations are therefore not checked against the attachments.
+    pub async fn load_canary(
+        bucket: &Bucket,
+        node: String,
+        script: &str,
+        canary: &crate::protocol::CanaryPointer,
+    ) -> anyhow::Result<Self> {
+        let primary = fleet::load_worker_at(
+            bucket,
+            script,
+            &canary.version,
+            &canary.prefix,
+            node.clone(),
+        )
+        .await?;
+        Self::resolve(bucket, node, primary, true).await
+    }
+
+    async fn resolve(
+        bucket: &Bucket,
+        node: String,
+        primary: LoadedDeployment,
+        canary: bool,
+    ) -> anyhow::Result<Self> {
         let primary_script = primary.script_name.clone();
         let mut loaded_scripts = BTreeMap::from([(primary_script.clone(), primary.prefix.clone())]);
         let mut loaded_consumers =
@@ -170,6 +204,9 @@ impl DeploymentGraph {
                     let Some(consumer) =
                         fleet::load_queue_consumer_attachment(bucket, &queue).await?
                     else {
+                        if canary && declared_by == Some(&primary_script) {
+                            continue;
+                        }
                         if let Some(script) = declared_by {
                             anyhow::bail!(
                                 "script {script:?} consumes queue {queue:?}, but the queue has no active consumer attachment; re-run `celld deploy`"
@@ -183,6 +220,9 @@ impl DeploymentGraph {
                             "queue {queue:?} is attached to script {:?}, but loaded script {script:?} also consumes it",
                             consumer.script_name
                         );
+                    }
+                    if canary && consumer.script_name == primary_script {
+                        continue;
                     }
                     if let Some(prefix) = loaded_scripts.get(&consumer.script_name) {
                         anyhow::ensure!(
@@ -334,6 +374,12 @@ impl Generation {
 
     pub fn has_cell_classes(&self) -> bool {
         !self.cell_configs.is_empty()
+    }
+
+    /// Fork: the container classes of every script in the graph. A node
+    /// holds one specification for a class, so a canary must not change it.
+    pub fn containers(&self) -> &[crate::container::ContainerSpec] {
+        &self.containers
     }
 
     /// Fork: the cron triggers, queues, workflows and Durable Object classes

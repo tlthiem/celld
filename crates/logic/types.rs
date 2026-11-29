@@ -864,11 +864,17 @@ pub enum Event {
     /// `max_age_ms` has passed since this event. A resident cell whose class
     /// is in `eager_classes` — the engine's reserved classes, which hold no
     /// application state worth waiting for — is forced at once.
+    ///
+    /// Fork: `canary` is the second generation of a gradual deployment. A
+    /// cell its split assigns to the canary moves to that generation, and
+    /// back when the share shrinks or the canary ends. The event is sent
+    /// again, with the same `generation`, whenever the canary changes.
     GenerationChanged {
         generation: u64,
         now_mono_ms: u64,
         max_age_ms: u64,
         eager_classes: Vec<String>,
+        canary: Option<crate::rollout::Canary>,
     },
     Published {
         op: OpId,

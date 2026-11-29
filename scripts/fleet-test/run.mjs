@@ -17,7 +17,8 @@ let ok = false;
 try {
   if (mode === "mesh") await (await import("./mesh.mjs")).run();
   else if (mode === "upgrade") await (await import("./upgrade.mjs")).run();
-  else throw new Error(`unknown mode ${mode}: use mesh or upgrade`);
+  else if (mode === "ops") await (await import("./ops.mjs")).run();
+  else throw new Error(`unknown mode ${mode}: use mesh, upgrade or ops`);
   ok = true;
 } catch (error) {
   console.error(`\n${error.stack ?? error}`);

@@ -94,6 +94,7 @@ pub mod queue_policy;
 pub mod r2_cli;
 pub(crate) mod r2_store;
 pub mod replication;
+pub mod rollout;
 pub mod runtime;
 pub mod session_lock;
 pub mod startup;

@@ -69,6 +69,10 @@ fn refuse(status: StatusCode, code: &str, message: impl Into<String>) -> HttpRep
     )
 }
 
+/// A refusal on the error side of a `Result`: boxed, because a reply is
+/// large and the success side is small.
+pub(super) type Refusal = Box<HttpReply>;
+
 fn not_found(what: &str) -> HttpReply {
     refuse(StatusCode::NOT_FOUND, "not_found", what)
 }
@@ -83,16 +87,16 @@ fn query_of(request: &Request<Incoming>) -> HashMap<String, String> {
         .collect()
 }
 
-fn page_limit(query: &HashMap<String, String>) -> Result<usize, HttpReply> {
+fn page_limit(query: &HashMap<String, String>) -> Result<usize, Refusal> {
     match query.get("limit") {
         None => Ok(DEFAULT_PAGE),
         Some(raw) => match raw.parse::<usize>() {
             Ok(limit) if (1..=MAX_PAGE).contains(&limit) => Ok(limit),
-            _ => Err(refuse(
+            _ => Err(Box::new(refuse(
                 StatusCode::BAD_REQUEST,
                 "invalid_limit",
                 format!("limit is an integer from 1 through {MAX_PAGE}"),
-            )),
+            ))),
         },
     }
 }
@@ -230,13 +234,16 @@ async fn cell_call(
 /// Read an action request: `POST`, signed with the fleet secret as
 /// `/runtime/` is, with `write=1`. Returns the JSON body (`null` when
 /// empty).
-async fn action_body(request: Request<Incoming>, app: &AppHandle) -> Result<Value, HttpReply> {
+pub(super) async fn action_body(
+    request: Request<Incoming>,
+    app: &AppHandle,
+) -> Result<Value, Refusal> {
     if request.method() != Method::POST {
-        return Err(refuse(
+        return Err(Box::new(refuse(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
             "an action is a POST",
-        ));
+        )));
     }
     let write = query_of(&request)
         .get("write")
@@ -249,7 +256,7 @@ async fn action_body(request: Request<Incoming>, app: &AppHandle) -> Result<Valu
     let headers = request.headers().clone();
     let body = match collect_limited_body(request.into_body(), MAX_PEER_CONTROL_BODY_BYTES).await {
         Ok(body) => body,
-        Err(error) => return Err(body_read_error("introspection action", error)),
+        Err(error) => return Err(Box::new(body_read_error("introspection action", error))),
     };
     if let Err(error) = app.peer_auth.verify(
         &method,
@@ -258,31 +265,31 @@ async fn action_body(request: Request<Incoming>, app: &AppHandle) -> Result<Valu
         &body,
         app.peer_auth.source(),
     ) {
-        return Err(peer_response(refuse(
+        return Err(Box::new(peer_response(refuse(
             error.status(),
             "signature_required",
             format!(
                 "{}; an action is signed with the fleet secret, as /runtime/ is",
                 error.message()
             ),
-        )));
+        ))));
     }
     if !write {
-        return Err(refuse(
+        return Err(Box::new(refuse(
             StatusCode::FORBIDDEN,
             "write_flag_required",
             "this action changes application data; repeat it with write=1",
-        ));
+        )));
     }
     if body.is_empty() {
         return Ok(Value::Null);
     }
     serde_json::from_slice(&body).map_err(|_| {
-        refuse(
+        Box::new(refuse(
             StatusCode::BAD_REQUEST,
             "invalid_body",
             "the body is not JSON",
-        )
+        ))
     })
 }
 
@@ -432,7 +439,7 @@ async fn cron_trigger(
 ) -> HttpReply {
     let body = match action_body(request, app).await {
         Ok(body) => body,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     let Some(cron) = body.get("cron").and_then(Value::as_str) else {
         return refuse(
@@ -530,7 +537,7 @@ async fn queue_list(
     let query = query_of(&request);
     let limit = match page_limit(&query) {
         Ok(limit) => limit,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     let generation = runtime.generation();
     let all = generation.inventory().queues();
@@ -638,7 +645,7 @@ async fn queue_action(
 ) -> HttpReply {
     let body = match action_body(request, app).await {
         Ok(body) => body,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     let Some(roles) = queue_roles(runtime, queue) else {
         return not_found("no such queue in the deployment");
@@ -736,7 +743,7 @@ async fn workflow_instances(
     let query = query_of(&request);
     let limit = match page_limit(&query) {
         Ok(limit) => limit,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     let generation = runtime.generation();
     let Some((script, _)) = generation.inventory().workflow(workflow) else {
@@ -777,10 +784,10 @@ fn workflow_instance_cell(
     runtime: &RuntimeManager,
     workflow: &str,
     instance: &str,
-) -> Result<String, HttpReply> {
+) -> Result<String, Refusal> {
     let generation = runtime.generation();
     let Some((script, _)) = generation.inventory().workflow(workflow) else {
-        return Err(not_found("no such workflow in the deployment"));
+        return Err(Box::new(not_found("no such workflow in the deployment")));
     };
     let valid = !instance.is_empty()
         && instance.len() <= 100
@@ -789,11 +796,11 @@ fn workflow_instance_cell(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
     if !valid {
-        return Err(refuse(
+        return Err(Box::new(refuse(
             StatusCode::BAD_REQUEST,
             "invalid_instance",
             "an instance id is at most 100 letters, digits, - and _",
-        ));
+        )));
     }
     Ok(inventory::workflow_instance_scope(
         &script.script,
@@ -812,7 +819,7 @@ async fn workflow_instance(
     let query = query_of(&request);
     let limit = match page_limit(&query) {
         Ok(limit) => limit,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     let after = match query.get("after").map(|raw| raw.parse::<u64>()) {
         None => 0,
@@ -827,7 +834,7 @@ async fn workflow_instance(
     };
     let cell = match workflow_instance_cell(runtime, workflow, instance) {
         Ok(cell) => cell,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     // No payloads here: this route is not authenticated. Parameters and
     // step results are read through the signed `/runtime/` route.
@@ -862,11 +869,11 @@ async fn workflow_action(
     action: &str,
 ) -> HttpReply {
     if let Err(reply) = action_body(request, app).await {
-        return reply;
+        return *reply;
     }
     let cell = match workflow_instance_cell(runtime, workflow, instance) {
         Ok(cell) => cell,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     tracing::info!(
         event = "introspect_action",
@@ -918,7 +925,9 @@ fn object_class_list(runtime: &RuntimeManager) -> Vec<(String, String)> {
         .collect()
 }
 
-static COUNTS: Mutex<Option<HashMap<String, (Instant, usize, bool)>>> = Mutex::new(None);
+/// Per class: when it was counted, the count, and whether it is exact.
+type Counts = HashMap<String, (Instant, usize, bool)>;
+static COUNTS: Mutex<Option<Counts>> = Mutex::new(None);
 
 /// The number of instances of a class in the bucket, counted at most once
 /// in [`COUNT_TTL`] and up to [`COUNT_CAP`].
@@ -998,18 +1007,20 @@ fn cell_view_json(view: &celld_logic::CellView, runtime: &RuntimeManager) -> Val
         // The SQLite files on this node's disk.
         "storageBytes": view
             .epoch
-            .and_then(|epoch| runtime.local_storage_bytes(&view.id, epoch)),
+            .and_then(|epoch| inventory::local_storage_bytes(runtime, &view.id, epoch)),
     })
 }
 
-fn known_class(runtime: &RuntimeManager, class: &str) -> Result<(), HttpReply> {
+fn known_class(runtime: &RuntimeManager, class: &str) -> Result<(), Refusal> {
     if object_class_list(runtime)
         .iter()
         .any(|(known, _)| known == class)
     {
         Ok(())
     } else {
-        Err(not_found("no such Durable Object class in the deployment"))
+        Err(Box::new(not_found(
+            "no such Durable Object class in the deployment",
+        )))
     }
 }
 
@@ -1022,10 +1033,10 @@ async fn object_instances(
     let query = query_of(&request);
     let limit = match page_limit(&query) {
         Ok(limit) => limit,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     if let Err(reply) = known_class(runtime, class) {
-        return reply;
+        return *reply;
     }
     let Some(bucket) = inventory::bucket() else {
         return refuse(
@@ -1110,7 +1121,7 @@ async fn object_instance(
     id: &str,
 ) -> HttpReply {
     if let Err(reply) = known_class(runtime, class) {
-        return reply;
+        return *reply;
     }
     let scope = format!("{class}:{id}");
     if !celld_logic::cell::valid_cell_scope(&scope) {
@@ -1170,10 +1181,10 @@ async fn object_held(
     let query = query_of(&request);
     let limit = match page_limit(&query) {
         Ok(limit) => limit,
-        Err(reply) => return reply,
+        Err(reply) => return *reply,
     };
     if let Err(reply) = known_class(runtime, class) {
-        return reply;
+        return *reply;
     }
     let after = query.get("cursor").cloned();
     let views = match app

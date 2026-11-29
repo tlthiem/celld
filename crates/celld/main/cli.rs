@@ -42,6 +42,8 @@ pub(crate) enum Action {
         json: bool,
     },
     Deploy(Vec<String>),
+    /// Fork: `celld deployment`, the moves of a gradual deployment.
+    Deployment(Vec<String>),
     Dev(Vec<String>),
     Cell(Vec<String>),
     D1(Vec<String>),
@@ -79,6 +81,7 @@ pub(crate) fn action_from_process() -> anyhow::Result<Action> {
         let arguments = arguments[1..].to_vec();
         match action {
             "deploy" => return Ok(Action::Deploy(arguments)),
+            "deployment" => return Ok(Action::Deployment(arguments)),
             "dev" => return Ok(Action::Dev(arguments)),
             "cell" => return Ok(Action::Cell(arguments)),
             "d1" => return Ok(Action::D1(arguments)),

@@ -839,6 +839,11 @@ impl RuntimeManager {
             // find neither, because `generation_by_id` answers "neither"
             // with the current generation and the call would cross.
             generations.draining.push(previous.clone());
+            // Fork: a canary that stays is split against the new stable
+            // version's classes.
+            if let Some(canary) = &mut generations.canary {
+                canary.split = Arc::new(canary_split(&next, &canary.generation, &canary.pointer));
+            }
             previous
         };
         tracing::info!(
@@ -855,6 +860,109 @@ impl RuntimeManager {
         // which every request reads.
         previous.retire();
         next
+    }
+
+    /// Fork: serve `generation` as the canary of a gradual deployment,
+    /// beside the current generation, with the share `pointer` names.
+    ///
+    /// From the moment this returns, a request or a cell the split assigns
+    /// to the canary uses it. A canary this replaces stops taking new work
+    /// and drains like a superseded generation.
+    pub fn set_canary(
+        &self,
+        generation: Generation,
+        pointer: crate::protocol::CanaryPointer,
+    ) -> crate::cell_runtime::CanaryGeneration {
+        let next = Arc::new(generation);
+        self.watch_generation(&next);
+        let (canary, previous) = {
+            let mut generations = self.generations.write().expect("generation lock poisoned");
+            let canary = crate::cell_runtime::CanaryGeneration {
+                split: Arc::new(canary_split(&generations.current, &next, &pointer)),
+                generation: next.clone(),
+                pointer: Arc::new(pointer),
+            };
+            let previous = generations.canary.replace(canary.clone());
+            if let Some(previous) = &previous {
+                generations.draining.push(previous.generation.clone());
+            }
+            (canary, previous)
+        };
+        tracing::info!(
+            event = "deployment_canary_started",
+            generation = next.id,
+            version = %next.version,
+            percent = canary.pointer.percent,
+            "canary generation serves beside the current one"
+        );
+        if let Some(previous) = previous {
+            previous.generation.retire();
+        }
+        canary
+    }
+
+    /// Fork: the share or the sticky key of the canary changed; the canary
+    /// itself did not. Nothing is built and nothing drains.
+    pub fn update_canary(
+        &self,
+        pointer: crate::protocol::CanaryPointer,
+    ) -> Option<crate::cell_runtime::CanaryGeneration> {
+        let mut generations = self.generations.write().expect("generation lock poisoned");
+        let current = generations.current.clone();
+        let canary = generations.canary.as_mut()?;
+        canary.split = Arc::new(canary_split(&current, &canary.generation, &pointer));
+        canary.pointer = Arc::new(pointer);
+        tracing::info!(
+            event = "deployment_canary_share",
+            generation = canary.generation.id,
+            version = %canary.generation.version,
+            percent = canary.pointer.percent,
+            "canary share changed"
+        );
+        Some(canary.clone())
+    }
+
+    /// Fork: the gradual deployment was aborted. The canary stops taking
+    /// new work and drains; its cells move back to the current generation.
+    pub fn clear_canary(&self) -> Option<Arc<Generation>> {
+        let previous = {
+            let mut generations = self.generations.write().expect("generation lock poisoned");
+            let previous = generations.canary.take()?;
+            generations.draining.push(previous.generation.clone());
+            previous.generation
+        };
+        tracing::info!(
+            event = "deployment_canary_ended",
+            generation = previous.id,
+            version = %previous.version,
+            "canary generation retired"
+        );
+        previous.retire();
+        Some(previous)
+    }
+
+    /// Fork: the canary was promoted. Its generation becomes the current
+    /// one without a rebuild, so the cells and isolates it already serves
+    /// stay as they are; the previous current generation drains.
+    pub fn promote_canary(&self) -> Option<Arc<Generation>> {
+        let (next, previous) = {
+            let mut generations = self.generations.write().expect("generation lock poisoned");
+            let canary = generations.canary.take()?;
+            let previous = std::mem::replace(&mut generations.current, canary.generation.clone());
+            generations.draining.push(previous.clone());
+            (canary.generation, previous)
+        };
+        install_container_specs(&next);
+        tracing::info!(
+            event = "deployment_canary_promoted",
+            generation = next.id,
+            version = %next.version,
+            previous_generation = previous.id,
+            previous_version = %previous.version,
+            "canary generation is the current one"
+        );
+        previous.retire();
+        Some(next)
     }
 
     /// Spawn the maintenance loop for one generation's cell pools.
@@ -929,7 +1037,19 @@ impl RuntimeManager {
         headers: Vec<(String, String)>,
         cancellation: Arc<RequestCancellationLifetime>,
     ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
-        let generation = self.generation();
+        Self::fetch_worker_on(self.generation(), url, method, body, headers, cancellation)
+    }
+
+    /// Fork: the same on a generation the caller chose: the current one, or
+    /// the canary of a gradual deployment.
+    pub fn fetch_worker_on(
+        generation: Arc<Generation>,
+        url: String,
+        method: String,
+        body: js::RequestBody,
+        headers: Vec<(String, String)>,
+        cancellation: Arc<RequestCancellationLifetime>,
+    ) -> impl std::future::Future<Output = anyhow::Result<HttpResponse>> + Send + 'static {
         let fetching = generation
             .stateless
             .fetch(url, method, body, headers, Some(cancellation));
@@ -1251,7 +1371,10 @@ impl RuntimeManager {
             .split_once(':')
             .map(|(class, _)| class)
             .ok_or_else(|| anyhow!("cell scope has no class: {cell}"))?;
-        let generation = self.generation();
+        // Fork: the canary's generation for a cell a gradual deployment
+        // assigns to it. The split names every class only one version has,
+        // so the generation chosen here has the class.
+        let generation = self.generation_for_cell(&cell);
         let config = generation
             .cell_config(class)
             .ok_or_else(|| anyhow!("no Worker exports Durable Object class {class}"))?;
@@ -3681,6 +3804,51 @@ async fn drive_cell_inner(
 
 fn path_text(path: &Path) -> &str {
     path.to_str().expect("celld data path must be UTF-8")
+}
+
+/// Fork: the split of a gradual deployment between two built generations.
+///
+/// A class only one of them has never splits. Neither do the engine's
+/// shared cells: a D1 database, a KV namespace, a queue and the cron
+/// schedule are one cell for both versions, and it runs the stable one. A
+/// container class stays with the stable version too, because the node
+/// holds one container specification for a class.
+fn canary_split(
+    stable: &Generation,
+    canary: &Generation,
+    pointer: &crate::protocol::CanaryPointer,
+) -> celld_logic::rollout::Split {
+    let shared = [
+        celld_logic::cron::RESERVED_CLASS,
+        crate::deploy::D1_CLASS,
+        crate::deploy::KV_CLASS,
+        crate::deploy::QUEUE_CLASS,
+    ];
+    let stable_classes = stable
+        .cell_configs
+        .keys()
+        .filter(|class| {
+            shared.contains(&class.as_str())
+                || !canary.cell_configs.contains_key(*class)
+                || stable
+                    .containers
+                    .iter()
+                    .any(|spec| &spec.class_name == *class)
+        })
+        .cloned()
+        .collect();
+    let canary_classes = canary
+        .cell_configs
+        .keys()
+        .filter(|class| !stable.cell_configs.contains_key(*class))
+        .cloned()
+        .collect();
+    celld_logic::rollout::Split {
+        salt: pointer.version.clone(),
+        threshold: celld_logic::rollout::threshold_of_percent(pointer.percent).unwrap_or(0),
+        stable_classes,
+        canary_classes,
+    }
 }
 
 /// Tell the container module which classes the current generation
