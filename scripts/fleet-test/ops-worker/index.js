@@ -2,7 +2,7 @@
 // besides HTTP, and a version label for the gradual deployment checks.
 //
 // A Durable Object with a SQLite table, a D1 database, a queue with a
-// dead-letter queue, a workflow, and two cron triggers. Every write returns
+// dead-letter queue, a workflow, two cron triggers, and one static asset. Every write returns
 // only after celld proved it durable, so the test can call a 200 an
 // acknowledged write. `env.VERSION` comes from the config: the test deploys
 // the same code under two labels.

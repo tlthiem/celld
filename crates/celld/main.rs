@@ -4065,6 +4065,9 @@ mod deployment;
 mod introspect;
 #[path = "main/peer_listener.rs"]
 mod peer_listener;
+// Fork: the answers of a node that waits for its first deployment.
+#[path = "main/standby.rs"]
+mod standby;
 use cli::{action_from_process, print_help, Action};
 
 #[cfg(all(test, celld_internal_tests))]
@@ -4553,15 +4556,28 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             // cell needs. Test both contracts here before the node serves.
             fleet::probe_storage_before_serving(&client, settings.control_plane).await?;
             let lease_client = node_bucket(&settings, managed_storage.as_ref(), true)?;
+            // Fork: both listeners are bound by now. While the node waits for
+            // its first deployment it answers on them, instead of leaving
+            // every connection in the listen queue (`main/standby.rs`).
             if settings.control_plane {
-                celld::control_plane::wait_for_initial_deployment(&client).await?;
+                standby::serve_until(
+                    &listener,
+                    &internal_listener,
+                    celld::control_plane::wait_for_initial_deployment(&client),
+                )
+                .await?;
                 deploy_agent = Some(client.clone());
             } else {
                 // A self-hosted node can start before its first `celld
                 // deploy`; wait for the pointer instead of exiting, or
                 // systemd restarts the node in a loop until a deployment
                 // exists. Managed mode already waited above.
-                fleet::wait_for_deployment_pointer(&client).await?;
+                standby::serve_until(
+                    &listener,
+                    &internal_listener,
+                    fleet::wait_for_deployment_pointer(&client),
+                )
+                .await?;
             }
             let peer_key = peer_auth::load_or_create(&client).await?;
             let graph = DeploymentGraph::load(&client, node.clone()).await?;

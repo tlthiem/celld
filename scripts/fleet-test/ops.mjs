@@ -139,7 +139,9 @@ async function introspection() {
   await call(fleet[2], "/queue/send?id=later&delay=900");
   const settled = await until("the queue to settle", 40, async () => {
     const queue = (await ask(fleet[0], "/introspect/queues/ops-jobs")).json;
-    return queue.counters?.acked === 5 && queue.counters?.deadLettered === 2 && queue.inFlightMessages === 0 ? queue : null;
+    // A dead letter is counted when its batch settles and leaves the
+    // queue a moment later, when the dead-letter queue has taken it.
+    return queue.counters?.acked === 5 && queue.counters?.deadLettered === 2 && queue.inFlightMessages === 0 && queue.movingCount === 0 ? queue : null;
   });
   check(
     "the queue reports its backlog, delayed and in-flight messages and its counters",
@@ -178,7 +180,7 @@ async function introspection() {
   const redriven = await act(fleet[0], "/introspect/queues/ops-jobs-dead/redrive?write=1", { limit: 1 });
   const back = await until("the redriven message to fail again", 40, async () => {
     const queue = (await ask(fleet[0], "/introspect/queues/ops-jobs")).json;
-    return queue.counters.deadLettered === 3 ? queue : null;
+    return queue.counters.deadLettered === 3 && queue.movingCount === 0 ? queue : null;
   });
   check("redrive sends a dead letter back to its queue", redriven.status === 200 && redriven.json.result.redriven === 1 && back.counters.deadLettered === 3, `redriven ${redriven.json?.result?.redriven}; dead-lettered ${back.counters.deadLettered}`);
   const purged = await act(fleet[1], "/introspect/queues/ops-jobs-dead/purge?write=1");
@@ -380,12 +382,19 @@ async function verifyWrites(label) {
   check(`${label}: every acknowledged write is there`, missing === 0 && d1Missing === 0, `${total} Durable Object writes and ${d1Acked.length} D1 writes, ${missing + d1Missing} missing`);
 }
 
-/** A copy of the Worker with another version label. Returns its directory. */
-function variant(label) {
+/**
+ * A copy of the Worker with another version label, in its variable and in
+ * its static asset. `broken` makes the module throw when it loads: the
+ * deploy succeeds, because it only bundles, and no node can build it.
+ * Returns its directory.
+ */
+function variant(label, broken = false) {
   const directory = path.join(work, `worker-${label}`);
   fs.cpSync(path.join(root, "scripts/fleet-test/ops-worker"), directory, { recursive: true });
   const config = path.join(directory, "wrangler.jsonc");
   fs.writeFileSync(config, fs.readFileSync(config, "utf8").replace('"VERSION": "v1"', `"VERSION": "${label}"`));
+  fs.writeFileSync(path.join(directory, "public/asset.txt"), `asset of ${label}\n`);
+  if (broken) fs.appendFileSync(path.join(directory, "index.js"), '\nthrow new Error("this version does not load");\n');
   return directory;
 }
 
@@ -533,6 +542,18 @@ async function gradual() {
       stranger.json.version === "v1",
     `canary ${forcedCanary.json.version}, stable ${forcedStable.json.version}, by id ${forcedById.json.version}, Cloudflare header ${cloudflare.json.version}, unknown id ${stranger.json.version}`,
   );
+  // A static asset comes from the version that serves the request.
+  const assets = { v1: 0, v2: 0, mixed: 0 };
+  await pool(600, 32, async (index) => {
+    const headers = { "x-celld-version-key": keys[index] };
+    const node = fleet[index % 3];
+    const asset = await get(node, "/asset.txt", headers);
+    const expected = ten.versions.get(keys[index]);
+    if (asset.text === `asset of ${expected}\n` && asset.version === (expected === "v2" ? v2 : v1)) assets[expected]++;
+    else assets.mixed++;
+  });
+  check("a static asset is the one of the version that serves the key", assets.mixed === 0 && assets.v2 > 30 && assets.v1 > 450, JSON.stringify(assets));
+
   const byAddress = new Map();
   let addressDisagreements = 0;
   await pool(1500, 32, async (index) => {
@@ -711,6 +732,29 @@ async function gradual() {
     none.share === 0 && none.unanswered === 0 && Object.keys(abortedCells).join() === v2 && [...abortedLoad.versions.values()].every((version) => version === "v2") && abortedLoad.disagreements === 0,
     `${[...twentyLoad.versions.values()].filter((version) => version === "v3").length} load objects had run the canary; objects now ${JSON.stringify(abortedCells)}`,
   );
+  section("gradual deployment: a canary that does not build");
+  const brokenDeploy = celld(bin, ["deploy", ".", "--bucket", `s3://${bucket}`, "--canary", "30"], variant("v4", true));
+  const refused = await until("every node to report the canary it could not build", 60, async () => {
+    const answers = [];
+    for (const node of fleet) {
+      const answer = (await ask(node, "/deployment")).json;
+      if (!answer.serving.canaryError) return null;
+      answers.push(answer);
+    }
+    return answers;
+  });
+  const broken = await measure("v4");
+  const softReload = await (await fetch(`${internal(fleet[0])}/reload?soft=1`, { method: "POST" })).json();
+  check(
+    "a canary that no node can build is reported by every node, and the stable version serves everything",
+    brokenDeploy.code === 0 && refused.every((answer) => answer.inSync === false && answer.serving.canary === null && answer.serving.stable.version === v2 && answer.serving.canaryError.error.includes("this version does not load")) &&
+      broken.unanswered === 0 && [...broken.versions.values()].every((version) => version === "v2") && softReload.canaryError.version === refused[0].pointer.canary.version,
+    `canaryError on three nodes: ${refused[0].serving.canaryError.error.slice(0, 80)}; ${keys.length} keys on the stable version`,
+  );
+  const cleared = await act(fleet[0], "/deployment/abort?write=1");
+  const afterBroken = await inStep("the stable version after the broken canary");
+  check("the abort clears it", cleared.status === 200 && afterBroken.every((answer) => answer.serving.canaryError === null && answer.pointer.canary === null), "canaryError is null on three nodes");
+
   const status = celld(bin, ["deployment", "status", "--json", "--bucket", `s3://${bucket}`]);
   const pointer = JSON.parse(status.out.split("\n").find((line) => line.startsWith("{")));
   check("celld deployment status reads the pointer", pointer.version === v2 && !("canary" in pointer), `stable ${pointer.version}`);
@@ -723,13 +767,74 @@ async function gradual() {
   note(`split accuracy: asked 10%, measured ${ten.share.toFixed(2)}%; asked 50%, measured ${fifty.share.toFixed(2)}%; asked 20%, measured ${twenty.share.toFixed(2)}% (${keys.length} keys each)`);
 }
 
+/** `count` parallel GETs of a URL, each on its own connection. Returns the outcomes by status. */
+async function burst(url, count) {
+  const outcomes = {};
+  await Promise.all(
+    Array.from({ length: count }, async () => {
+      let outcome;
+      try {
+        const response = await fetch(url, { signal: AbortSignal.timeout(5000), headers: { connection: "close" } });
+        await response.arrayBuffer();
+        outcome = String(response.status);
+      } catch (error) {
+        outcome = error.name === "TimeoutError" ? "timeout" : (error.cause?.code ?? error.name);
+      }
+      outcomes[outcome] = (outcomes[outcome] ?? 0) + 1;
+    }),
+  );
+  return outcomes;
+}
+
+/** A node that starts before the first deployment answers, stops on request, and serves the deployment when it arrives. */
+async function beforeTheFirstDeployment() {
+  section("a node without a deployment");
+  const idle = defineNode("node-idle", 4, { bin, bucket, env });
+  startNode(idle);
+  startNode(fleet[0]);
+  const started = now();
+  const health = await until("the health path of a node without a deployment", 30, async () => {
+    const response = await fetch(`${pub(fleet[0])}/.well-known/celld/health`, { signal: AbortSignal.timeout(2000) });
+    return { status: response.status, state: response.headers.get("x-celld-state"), body: await response.json() };
+  });
+  check(
+    "the health path answers at once: not healthy, and why",
+    health.status === 503 && health.body.ok === false && health.body.reason === "no_deployment" && health.state === "no-deployment",
+    `${health.status} ${JSON.stringify(health.body)} ${now() - started} ms after the start`,
+  );
+  const other = await call(fleet[0], "/cell/a/put?id=1", 3000);
+  const internalState = await ask(fleet[0], "/state");
+  const levels = await ask(fleet[0], "/log-level");
+  check(
+    "every other path answers 503, and the internal listener answers too",
+    other.status === 503 && other.json.error === "no_deployment" && internalState.status === 503 && internalState.json.awaiting_deployment === true && levels.status === 200,
+    `public ${other.status} ${other.json?.error}; /state ${internalState.status}; /log-level ${levels.status}`,
+  );
+  const flood = await burst(`${pub(fleet[0])}/.well-known/celld/health`, 600);
+  check("600 connections at once are all answered", flood["503"] === 600, JSON.stringify(flood));
+  const stopAt = now();
+  const stop = await fetch(`${internal(idle)}/shutdown`, { method: "POST", signal: AbortSignal.timeout(5000) });
+  const exit = await waitExit(idle, 10);
+  check("POST /shutdown is answered and the node stops", stop.status === 200 && exit.code === 0, `200 and exit ${exit.code} in ${now() - stopAt} ms`);
+
+  const pid = fleet[0].process.pid;
+  const deployed = celld(bin, ["deploy", ".", "--bucket", `s3://${bucket}`], path.join(root, "scripts/fleet-test/ops-worker"));
+  check("deploy", deployed.code === 0, deployed.out.trim().split("\n").at(-1));
+  await waitHealthy(fleet[0]);
+  const served = await call(fleet[0], "/version");
+  check(
+    "the waiting node serves the deployment without a restart",
+    served.status === 200 && served.json.version === "v1" && fleet[0].exit === null && fleet[0].process.pid === pid,
+    `healthy ${now() - started} ms after its start, same process`,
+  );
+}
+
 export async function run() {
   section("start: three nodes of this build");
   note(celld(bin, ["--version"]).out.split("\n").find((line) => line.startsWith("celld ")));
   await startS3([bucket]);
-  const deployed = celld(bin, ["deploy", ".", "--bucket", `s3://${bucket}`], path.join(root, "scripts/fleet-test/ops-worker"));
-  check("deploy", deployed.code === 0, deployed.out.trim().split("\n").at(-1));
-  for (const node of fleet) startNode(node);
+  await beforeTheFirstDeployment();
+  for (const node of fleet.slice(1)) startNode(node);
   for (const node of fleet) await waitHealthy(node);
   if (only.has("introspect")) await introspection();
   if (only.has("gradual")) await gradual();

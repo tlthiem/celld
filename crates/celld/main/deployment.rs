@@ -191,7 +191,22 @@ fn pointer_json(pointer: &DeployPointer) -> Value {
 }
 
 /// What this node serves, where its cells run, and its request counters.
-async fn node_view(app: &AppHandle, runtime: &RuntimeManager) -> Value {
+/// `pointer` is the pointer as just read, when the caller has it: a canary
+/// this node failed to build is reported only while the pointer still names
+/// it.
+async fn node_view(
+    app: &AppHandle,
+    runtime: &RuntimeManager,
+    pointer: Option<&DeployPointer>,
+) -> Value {
+    let failure = celld::rollout::failure().filter(|failure| {
+        pointer.is_none_or(|pointer| {
+            pointer
+                .canary
+                .as_ref()
+                .is_some_and(|canary| canary.version == failure.version)
+        })
+    });
     let current = runtime.generation();
     let canary = runtime.canary();
     let (by_generation, moving) = match app.introspect(IntrospectQuery::Generations).await {
@@ -242,7 +257,7 @@ async fn node_view(app: &AppHandle, runtime: &RuntimeManager) -> Value {
         })),
         // A canary the pointer names and this node could not build: the
         // stable version serves its share here.
-        "canaryError": celld::rollout::failure(),
+        "canaryError": failure,
         // Durable Objects in memory on this node, by the version they run,
         // and the ones changing version right now.
         "cells": { "byVersion": cells, "moving": moving },
@@ -265,7 +280,7 @@ async fn status(app: &AppHandle, runtime: &RuntimeManager) -> HttpReply {
         },
         None => None,
     };
-    let serving = node_view(app, runtime).await;
+    let serving = node_view(app, runtime, pointer.as_ref()).await;
     // In step: this node serves exactly the versions the pointer names, at
     // the share and with the sticky key it names.
     let serving_canary = runtime.canary();
@@ -403,7 +418,7 @@ async fn action(
             // Whether this node already serves it. The others follow at
             // their next poll or at a POST /reload.
             "node": followed,
-            "serving": node_view(app, runtime).await,
+            "serving": node_view(app, runtime, Some(&pointer)).await,
         }),
     )
 }

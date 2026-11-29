@@ -80,9 +80,11 @@ The fork checks a change with these steps:
 - `scripts/smoke.sh` starts `celld dev` on example projects and checks their
   responses: a Worker, a rebuild after an edit, a Durable Object across a
   restart, KV, D1, R2, a hibernating WebSocket, a promise that requests of
-  one isolate share (`scripts/smoke/shared`), and a self-test Worker
-  (`scripts/smoke/selftest`) that checks Web Crypto against fixed vectors,
-  compression, HTMLRewriter, URLPattern, and outbound HTTP and TLS.
+  one isolate share (`scripts/smoke/shared`), a node without a deployment
+  (its answers on both listeners, and `POST /shutdown`), and a self-test
+  Worker (`scripts/smoke/selftest`) that checks Web Crypto against fixed
+  vectors, compression, HTMLRewriter, URLPattern, `cloudflare:email`, and
+  outbound HTTP and TLS.
 - A release candidate runs the smoke test against each release binary and
   against the binary inside the container image.
 
@@ -365,6 +367,45 @@ in `/state`, `canary` and `canaryError` in the answer of `POST /reload`.
 New log events: `deployment_canary_started`, `deployment_canary_share`,
 `deployment_canary_promoted`, `deployment_canary_ended`,
 `deployment_canary_failed`, `deployment_step`, `introspect_action`.
+
+#### A node without a deployment answered nobody
+
+**What was seen.** A node started before the first `celld deploy`. Health
+checks against it hung until their client gave up, connections piled up
+(754 unaccepted on a Linux host within minutes; on macOS the kernel reset
+new connections once 128 waited), and `POST /shutdown` on the internal
+listener timed out during a drain.
+
+**What happened.** The node binds its public and its internal listener
+early, then waits for `deploy/current.json`, and the accept loops start
+after that wait. Until a deployment existed, every connection to either
+listener stayed in the kernel's listen queue. The same on upstream v0.6.3
+and on 0.6.3-fc.5: 3 s without an answer on `/.well-known/celld/health`,
+on `/state` and on `POST /shutdown`, in each case until the client's
+timeout.
+
+**The patch.** `crates/celld/main/standby.rs` serves both listeners while
+the wait lasts. The health path answers `503` with
+`{"ok":false,"reason":"no_deployment"}`, every other public path `503` with
+`Retry-After: 2`, each with `x-celld-state: no-deployment`. On the internal
+listener `POST /shutdown` answers `200` and ends the process with exit code
+0 (the node has no lease and no cell, so there is nothing to hand off),
+`/log-level` works, `/state` answers `503` with `"awaiting_deployment":
+true`. Every answer closes its connection, so none of them lives into
+normal operation. At most 1024 connections are served at a time.
+
+**Not changed.** The wait itself, and what the node does when the
+deployment arrives: it serves it without a restart. SIGTERM ends a waiting
+node at once, as before. The peer listener is not served during the wait;
+no peer dials a node without a lease.
+
+**Verify.** `scripts/smoke.sh` starts a node on an empty local store and
+checks the four answers and the exit code. `scripts/fleet-test.sh ops`
+starts a node against an empty bucket: the health path answered 607 ms
+after the process started, 600 connections opened at once were all
+answered `503`, `POST /shutdown` on a second waiting node was answered and
+the process exited with code 0 106 ms later, and the first node served
+the deployment 3.3 s after its start, in the same process.
 
 #### `cloudflare:email` threw at construction
 

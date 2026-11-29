@@ -3,6 +3,7 @@
   "main": "index.js",
   "compatibility_date": "2026-08-18",
   "vars": { "VERSION": "v1" },
+  "assets": { "directory": "./public" },
   "durable_objects": { "bindings": [{ "name": "PROBE", "class_name": "Probe" }] },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Probe"] }],
   "d1_databases": [

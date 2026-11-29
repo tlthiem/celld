@@ -512,6 +512,16 @@ celld \
 non-loopback `--listen`. You must route the advertised address to the
 internal listener, not to the public listener; celld cannot verify this.
 
+A node can start before the first `celld deploy`. It waits for the
+deployment and serves it without a restart. While it waits it answers on
+both listeners: `/.well-known/celld/health` with `503` and
+`{"ok":false,"reason":"no_deployment"}`, every other public path with `503`,
+`Retry-After: 2` and `{"error":"no_deployment",...}`, each with the header
+`x-celld-state: no-deployment`. On the internal listener `POST /shutdown`
+answers and stops the node, `/log-level` works, and `/state` answers `503`
+with `"awaiting_deployment": true`. The node holds no lease and no cell in
+that state.
+
 ## Add nodes
 
 Start each node with the same bucket settings and its own reachable
