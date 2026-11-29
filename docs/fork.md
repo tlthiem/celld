@@ -404,11 +404,16 @@ no peer dials a node without a lease.
 
 **Verify.** `scripts/smoke.sh` starts a node on an empty local store and
 checks the four answers and the exit code. `scripts/fleet-test.sh ops`
-starts a node against an empty bucket: the health path answered 607 ms
+starts a node against an empty bucket: the health path answered 601 ms
 after the process started, 600 connections opened at once were all
 answered `503`, `POST /shutdown` on a second waiting node was answered and
-the process exited with code 0 106 ms later, and the first node served
-the deployment 3.3 s after its start, in the same process.
+the process exited with code 0 107 ms later, and the first node served
+the deployment 3.3 s after its start, in the same process. The first
+version of the patch answered too early: a node that restarts with a
+deployment present read the pointer for a few milliseconds and told the
+requests that arrived then that it had no deployment. The `mesh` restart
+check caught it (72 of its requests got that `503`), and the node now
+answers early only after it has found no deployment.
 
 #### `cloudflare:email` threw at construction
 
@@ -420,7 +425,49 @@ constructs a message.
 
 #### Verify
 
-VERIFY_PLACEHOLDER
+`cargo clippy --profile lab --all-targets -- -D warnings` is clean, and
+`cargo test --profile lab` runs 103 tests: 16 in
+`crates/logic/tests/rollout.rs` (the share of 100,000 keys of four shapes
+is within 0.5 points of 1%, 10%, 50% and 90%; a growing share only adds
+keys; a canary moves exactly the cells the split assigns to it, with no
+ownership effect; an abort and a promotion move the others), four for the
+counters and the pointer in `crates/celld/rollout.rs`, and four for the
+version and key headers in `crates/celld/main/deployment.rs`.
+
+`scripts/smoke.sh` with the 0.6.3-fc.5 binary as the previous release
+passes, with the upgrade and the rollback of a Durable Object and a D1
+database. `scripts/fleet-test.sh mesh` passes its 86 checks (74,368
+requests in the 20 s in which every node restarts three times, none
+failed) and `upgrade` its 16.
+
+`scripts/fleet-test.sh ops` (three nodes, a local S3 server, 80 checks):
+
+| step | result |
+| --- | --- |
+| cron | both triggers with their next run; a manual run of each (one fails, with its message); the scheduled run on the minute with its duration and node; an unsigned action `401`, one without `write=1` `403`, `/do/.cron:<script>` `403` |
+| queue | 5 jobs acknowledged, 2 retried once and dead-lettered, 1 delayed: `delivered` 9, `acked` 5, `retried` 2, `deadLettered` 2, backlog 1, dead-letter queue 2; pause keeps 3 new messages, resume delivers them; redrive 1, purge 2 |
+| workflow | four instances: `complete` 1, `waiting` 2, `errored` 1; the filter by status and the paging; the failed step with its error and times; pause, resume, terminate, restart, each followed by the index |
+| Durable Objects | 25 instances counted from the bucket; the nodes' own counts add up to 25; three pages of 10 list each once with its owner; the owner reports state, size, last activity and the one alarm |
+| canary at 10% | 10.00% of 3000 keys, each key the same on three nodes; 33 of 359 objects in memory (9.2%); 600 asset requests, each the asset of its key's version; 10.73% of 1500 `X-Forwarded-For` addresses; 9.87% of 3000 requests without a key |
+| every node restarts | no request failed; 0 of 3000 keys and 0 of 324 objects changed version |
+| 50% | 50.67% of the keys; none of the 300 keys of the first tenth left the canary; 164 of 326 objects (50.3%) |
+| promotion | every key and object on the promoted version; the queue's consumer attachment and the script's pointer moved; no node holds the old version |
+| a second canary at 20% | 19.17% of the keys, 54 of them also in the first tenth of the first canary; an fc.5 node that joins serves the stable version to 300 of 300 keys; `celld deployment abort` moves every key and object back |
+| a canary whose module throws at load | every node reports `canaryError`, the stable version serves 3000 of 3000 keys, the abort clears it |
+| the whole gradual deployment | 1643 requests of the load, none failed; 1482 acknowledged Durable Object writes and 161 D1 writes read back, none missing |
+
+The shares are the same in every run: they depend only on the keys and on
+the canary's version id.
+
+Not covered by a test: a canary of a deployment with service bindings or
+containers, WebSockets held across a move of the share (the move uses the
+deployment swap, which `mesh` and the fc.1 lifecycle tests cover for a
+deployment), the Managed Control Plane mode, and GCS and Azure listings.
+The `mesh` check "a2 stops; the socket it relayed closes with 1012 and no
+message is lost" failed in one of six runs on this build and in one of six
+on 0.6.3-fc.5: the last two to eight messages a client sent through a
+relaying node that stopped, none of them acknowledged, were not stored.
+This release does not change that path.
 
 ### 0.6.3-fc.5
 
