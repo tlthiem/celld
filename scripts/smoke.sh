@@ -287,7 +287,7 @@ done
 expect "health without a deployment" '{"ok":false,"reason":"no_deployment"} 503' "$got"
 expect "any other path" "503" "$(curl -s -m 2 -o /dev/null -w '%{http_code}' "$base/x")"
 expect "the state header" "no-deployment" \
-  "$(curl -s -m 2 -o /dev/null -w '%header{x-celld-state}' "$base/x")"
+  "$(curl -s -m 2 -o /dev/null -D - "$base/x" | tr -d '\r' | awk -F': ' 'tolower($1) == "x-celld-state" { print $2 }')"
 expect "shutdown" '{"ok":true} 200' \
   "$(curl -s -m 5 -X POST -w ' %{http_code}' "http://127.0.0.1:$internal_port/shutdown")"
 code=0
