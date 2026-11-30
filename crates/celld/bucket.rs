@@ -197,6 +197,56 @@ pub struct Bucket {
     /// to. Call sites keep forming unprefixed keys; this type is the one
     /// place that knows where in the bucket a fleet lives.
     pub prefix: String,
+    /// What this store's ETags say about the bytes they label, shared by
+    /// the clones of one client. See [`Bucket::get`].
+    etags: Arc<EtagCheck>,
+}
+
+/// A read whose body is not the object its ETag names. versitygw 1.8.0
+/// (posix) answers a GET that overlaps a PUT of the same key with the new
+/// ETag and the old body. A caller that derives its next record from that
+/// body and guards the write with that ETag replaces a record it never read:
+/// two nodes then both win the ownership compare-and-swap for one epoch.
+/// Where ETags are the MD5 of the body, as on S3 for a single-part upload
+/// without SSE-KMS, R2, MinIO and versitygw, `get` sees the tear and reads
+/// again until the pair agrees.
+#[derive(Default)]
+struct EtagCheck {
+    /// `true` once a write showed that this store's ETag is the MD5 of the
+    /// body, `false` once one showed that it is not. Unset until a write
+    /// or the probe in [`Bucket::content_md5_etags`] says.
+    content_md5: std::sync::OnceLock<bool>,
+    /// Whether this client reported a torn read already.
+    reported: std::sync::atomic::AtomicBool,
+}
+
+/// The largest body whose ETag `get` checks. Every record a conditional
+/// write replaces (ownership, node leases, node-log records, the drain
+/// token, deployment pointers) is a few hundred bytes.
+const ETAG_CHECK_MAX_BYTES: usize = 1 << 20;
+/// How long `get` keeps reading a torn object before it fails the read. A
+/// tear lasts as long as the PUT that causes it.
+const TORN_READ_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The MD5 an S3 ETag names, in lowercase hex, or `None` for an ETag of
+/// another form (a multipart upload's `<md5>-<parts>`, an opaque value).
+fn etag_md5(token: &str) -> Option<String> {
+    let hex = token.trim_start_matches("W/").trim_matches('"');
+    (hex.len() == 32 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+fn md5_hex<'a>(chunks: impl IntoIterator<Item = &'a [u8]>) -> String {
+    use md5::Digest;
+    let mut hasher = md5::Md5::new();
+    for chunk in chunks {
+        hasher.update(chunk);
+    }
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// One page of [`Bucket::common_prefixes_page`].
@@ -544,11 +594,11 @@ fn user_metadata(attributes: &Attributes) -> Vec<(String, String)> {
 /// paginated listing serves an operator command rather than a node
 /// decision, so no injected store reaches one. Refusing is louder than an
 /// empty page, which a caller would read as a fleet that holds no cells.
-#[cfg(celld_internal_tests)]
+#[cfg(any(test, celld_internal_tests))]
 #[derive(Debug)]
 struct UnpaginatedStore;
 
-#[cfg(celld_internal_tests)]
+#[cfg(any(test, celld_internal_tests))]
 #[async_trait::async_trait]
 impl PaginatedListStore for UnpaginatedStore {
     async fn list_paginated(
@@ -578,6 +628,7 @@ impl Bucket {
             backend: StorageBackend::S3,
             name: "telemetry-test".to_string(),
             prefix,
+            etags: Arc::default(),
         }
     }
 
@@ -598,6 +649,7 @@ impl Bucket {
             backend,
             name,
             prefix,
+            etags: Arc::default(),
         }
     }
 
@@ -651,6 +703,7 @@ impl Bucket {
             backend: StorageBackend::Local,
             name: database.display().to_string(),
             prefix: String::new(),
+            etags: Arc::default(),
         })
     }
 
@@ -833,6 +886,7 @@ impl Bucket {
             backend,
             name: bucket.to_string(),
             prefix,
+            etags: Arc::default(),
         })
     }
 
@@ -919,7 +973,124 @@ impl Bucket {
     }
 
     /// Body and CAS token, or `None` when the key does not exist.
+    ///
+    /// The body is the object the token names. A caller decides its next
+    /// write from the body and guards that write with the token, so a pair
+    /// from two versions would let it replace a record it never read (see
+    /// [`EtagCheck`]). On a store whose ETags are content MD5s a torn pair
+    /// is read again until it agrees, and fails the read after
+    /// [`TORN_READ_DEADLINE`].
     pub async fn get(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
+        let started_ms = crate::asyncrt::mono_ms();
+        let mut pause = Duration::from_millis(5);
+        loop {
+            let Some((bytes, token)) = self.get_once(key).await? else {
+                return Ok(None);
+            };
+            if !self.read_is_torn(&bytes, &token).await? {
+                return Ok(Some((bytes, token)));
+            }
+            if !self
+                .etags
+                .reported
+                .swap(true, std::sync::atomic::Ordering::Relaxed)
+            {
+                tracing::warn!(
+                    event = "bucket_read_torn",
+                    bucket = %self.name,
+                    key,
+                    "the store answered a read with the ETag of one version and \
+                     the body of another; reading again (a store that does this \
+                     breaks conditional writes for any client that trusts the pair)"
+                );
+            }
+            if crate::asyncrt::mono_ms().saturating_sub(started_ms)
+                >= TORN_READ_DEADLINE.as_millis() as u64
+            {
+                anyhow::bail!(
+                    "read {}://{}/{key}: for {} s the store answered with a body \
+                     that is not the object its ETag names",
+                    self.scheme(),
+                    self.name,
+                    TORN_READ_DEADLINE.as_secs()
+                );
+            }
+            crate::asyncrt::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(200));
+        }
+    }
+
+    /// Whether `bytes` is not the object `token` names. Only a store whose
+    /// ETags are content MD5s can say; on any other store a read is taken
+    /// as it comes.
+    async fn read_is_torn(&self, bytes: &Bytes, token: &str) -> anyhow::Result<bool> {
+        if self.backend != StorageBackend::S3 || bytes.len() > ETAG_CHECK_MAX_BYTES {
+            return Ok(false);
+        }
+        let Some(named) = etag_md5(token) else {
+            return Ok(false);
+        };
+        if md5_hex([bytes.as_ref()]) == named {
+            return Ok(false);
+        }
+        self.content_md5_etags().await
+    }
+
+    /// Remember what one write of a known body showed about this store's
+    /// ETags.
+    fn learn_etags(&self, digest: Option<&str>, token: &str) {
+        if let Some(digest) = digest {
+            let _ = self
+                .etags
+                .content_md5
+                .set(etag_md5(token).as_deref() == Some(digest));
+        }
+    }
+
+    /// The MD5 of a body `put` or `put_cas` sends, when its ETag can be
+    /// checked against it.
+    fn payload_md5(&self, payload: &PutPayload) -> Option<String> {
+        (self.backend == StorageBackend::S3
+            && payload.content_length() <= ETAG_CHECK_MAX_BYTES
+            && self.etags.content_md5.get().is_none())
+        .then(|| md5_hex(payload.iter().map(|chunk| chunk.as_ref())))
+    }
+
+    /// Whether this store's ETag is the MD5 of the object body. Writes
+    /// usually answered this already; otherwise one object under `probe/`
+    /// does.
+    async fn content_md5_etags(&self) -> anyhow::Result<bool> {
+        if let Some(known) = self.etags.content_md5.get() {
+            return Ok(*known);
+        }
+        let key = Self::probe_key("etag");
+        let body = Bytes::from_static(b"celld: is the ETag the MD5 of the body?");
+        let digest = md5_hex([body.as_ref()]);
+        let path = Path::from(self.key(&key).as_str());
+        let result = self
+            .store
+            .put(&path, PutPayload::from(body))
+            .await
+            .with_context(|| {
+                format!(
+                    "write {}://{}/{key} to learn what the store's ETags are",
+                    self.scheme(),
+                    self.name
+                )
+            })?;
+        if let Err(error) = self.store.delete(&path).await {
+            tracing::warn!(%error, "the ETag probe could not delete its object");
+        }
+        let token = result.e_tag.unwrap_or_default();
+        self.learn_etags(Some(&digest), &token);
+        Ok(*self
+            .etags
+            .content_md5
+            .get()
+            .expect("set by the probe above"))
+    }
+
+    async fn get_once(&self, key: &str) -> anyhow::Result<Option<(Bytes, String)>> {
         let key = self.key(key);
         match self.store.get(&Path::from(key.as_str())).await {
             Ok(result) => {
@@ -959,10 +1130,16 @@ impl Bucket {
 
     pub async fn put(&self, key: &str, body: impl Into<PutPayload>) -> anyhow::Result<()> {
         let key = self.key(key);
-        self.store
-            .put(&Path::from(key.as_str()), body.into())
+        let payload = body.into();
+        let digest = self.payload_md5(&payload);
+        let result = self
+            .store
+            .put(&Path::from(key.as_str()), payload)
             .await
             .with_context(|| format!("write {}://{}/{key}", self.scheme(), self.name))?;
+        if let Some(token) = result.e_tag.as_deref() {
+            self.learn_etags(digest.as_deref(), token);
+        }
         Ok(())
     }
 
@@ -1042,16 +1219,17 @@ impl Bucket {
             None => PutMode::Create,
             Some(token) => PutMode::Update(self.backend.update(token)),
         };
+        let payload = body.into();
+        let digest = self.payload_md5(&payload);
         match self
             .cas_store
-            .put_opts(
-                &Path::from(key.as_str()),
-                body.into(),
-                PutOptions::from(mode),
-            )
+            .put_opts(&Path::from(key.as_str()), payload, PutOptions::from(mode))
             .await
         {
             Ok(result) => {
+                if let Some(token) = result.e_tag.as_deref() {
+                    self.learn_etags(digest.as_deref(), token);
+                }
                 // The write applied; a result without a usable token still
                 // surfaces as `Err`, which callers already treat as "may
                 // have committed" and reconcile.
@@ -2147,4 +2325,291 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
             || text.contains("status code: 403 Forbidden")
             || text.contains("status code: 401 Unauthorized")
     })
+}
+
+#[cfg(test)]
+mod torn_read_tests {
+    //! A store that answers a GET overlapping a PUT with the new ETag and
+    //! the old body, as versitygw 1.8.0 (posix) does, and two nodes that
+    //! claim the same unowned cell through it: the read, the next epoch
+    //! from the body, the compare-and-swap guarded by the ETag.
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Default)]
+    struct TornStore {
+        /// key -> (body, ETag)
+        objects: Mutex<HashMap<String, (Bytes, String)>>,
+        /// key -> (the body before the last PUT, reads left that see it)
+        tearing: Mutex<HashMap<String, (Bytes, usize)>>,
+        /// The next PUT of a key leaves this many torn reads behind it.
+        tear_next_put: Mutex<usize>,
+        /// ETags are the MD5 of the body (S3, R2, versitygw) or opaque.
+        opaque: bool,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl std::fmt::Display for TornStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("TornStore")
+        }
+    }
+
+    impl TornStore {
+        fn etag(&self, body: &[u8], serial: usize) -> String {
+            if self.opaque {
+                format!("\"opaque-{serial}\"")
+            } else {
+                format!("\"{}\"", md5_hex([body]))
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for TornStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            let body = Bytes::from(
+                payload
+                    .iter()
+                    .flat_map(|chunk| chunk.to_vec())
+                    .collect::<Vec<_>>(),
+            );
+            let key = location.to_string();
+            let mut objects = self.objects.lock().unwrap();
+            let current = objects.get(&key).cloned();
+            let refuse = |source: &str| object_store::Error::Precondition {
+                path: key.clone(),
+                source: source.to_string().into(),
+            };
+            match (&opts.mode, &current) {
+                (PutMode::Create, Some(_)) => {
+                    return Err(object_store::Error::AlreadyExists {
+                        path: key.clone(),
+                        source: "exists".into(),
+                    })
+                }
+                (PutMode::Update(version), Some((_, etag)))
+                    if version.e_tag.as_deref() != Some(etag.as_str()) =>
+                {
+                    return Err(refuse("ETag does not match"))
+                }
+                (PutMode::Update(_), None) => return Err(refuse("absent")),
+                _ => {}
+            }
+            let etag = self.etag(
+                &body,
+                objects.len() + 1_000 * self.gets.load(std::sync::atomic::Ordering::SeqCst),
+            );
+            let mut tear = self.tear_next_put.lock().unwrap();
+            if *tear > 0 {
+                if let Some((old, _)) = &current {
+                    self.tearing
+                        .lock()
+                        .unwrap()
+                        .insert(key.clone(), (old.clone(), *tear));
+                }
+                *tear = 0;
+            }
+            objects.insert(key, (body, etag.clone()));
+            Ok(object_store::PutResult {
+                e_tag: Some(etag),
+                version: None,
+            })
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            _location: &Path,
+            _opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            Err(object_store::Error::NotImplemented)
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            _options: GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let key = location.to_string();
+            let Some((mut body, etag)) = self.objects.lock().unwrap().get(&key).cloned() else {
+                return Err(object_store::Error::NotFound {
+                    path: key,
+                    source: "absent".into(),
+                });
+            };
+            if let Some((old, left)) = self.tearing.lock().unwrap().get_mut(&key) {
+                if *left > 0 {
+                    *left -= 1;
+                    body = old.clone();
+                }
+            }
+            let size = body.len() as u64;
+            Ok(object_store::GetResult {
+                payload: object_store::GetResultPayload::Stream(Box::pin(
+                    futures_util::stream::once(async move { Ok(body) }),
+                )),
+                meta: ObjectMeta {
+                    location: location.clone(),
+                    last_modified: chrono::Utc::now(),
+                    size,
+                    e_tag: Some(etag),
+                    version: None,
+                },
+                range: 0..size,
+                attributes: Attributes::default(),
+            })
+        }
+
+        async fn delete(&self, location: &Path) -> object_store::Result<()> {
+            self.objects.lock().unwrap().remove(&location.to_string());
+            Ok(())
+        }
+
+        fn list(
+            &self,
+            _prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            Box::pin(futures_util::stream::once(async {
+                Err(object_store::Error::NotImplemented)
+            }))
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            _prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            Err(object_store::Error::NotImplemented)
+        }
+
+        async fn copy(&self, _from: &Path, _to: &Path) -> object_store::Result<()> {
+            Err(object_store::Error::NotImplemented)
+        }
+
+        async fn copy_if_not_exists(&self, _from: &Path, _to: &Path) -> object_store::Result<()> {
+            Err(object_store::Error::NotImplemented)
+        }
+    }
+
+    fn bucket(store: Arc<TornStore>) -> Bucket {
+        Bucket {
+            store: store.clone(),
+            paginated: Arc::new(UnpaginatedStore),
+            cas_store: store,
+            backend: StorageBackend::S3,
+            name: "torn".to_string(),
+            prefix: String::new(),
+            etags: Arc::default(),
+        }
+    }
+
+    const KEY: &str = "cells/Counter:x/own.json";
+
+    /// One runtime for the module, installed as the process host once:
+    /// `get` sleeps through `asyncrt`, which needs the host handle.
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        let runtime = RUNTIME.get_or_init(|| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .enable_all()
+                .build()
+                .unwrap();
+            crate::asyncrt::set_host_handle(runtime.handle().clone());
+            runtime
+        });
+        runtime.block_on(future)
+    }
+
+    fn record(node: &str, epoch: u64) -> Bytes {
+        Bytes::from(format!(r#"{{"node":"{node}","epoch":{epoch}}}"#))
+    }
+
+    /// What a claim of an unowned record does: read it, take the next
+    /// epoch, write it guarded by the ETag of the read. `None` when the
+    /// read showed an owner.
+    async fn claim(bucket: &Bucket, node: &str) -> Option<(u64, bool)> {
+        let (body, token) = bucket.get(KEY).await.unwrap().unwrap();
+        let read: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if read["node"] != "" {
+            return None;
+        }
+        let epoch = read["epoch"].as_u64().unwrap() + 1;
+        let applied = bucket
+            .put_cas(KEY, record(node, epoch), Some(&token))
+            .await
+            .unwrap()
+            .is_some();
+        Some((epoch, applied))
+    }
+
+    #[test]
+    fn a_torn_read_does_not_win_a_claimed_epoch() {
+        run(a_torn_read_does_not_win_a_claimed_epoch_async());
+    }
+
+    async fn a_torn_read_does_not_win_a_claimed_epoch_async() {
+        let store = Arc::new(TornStore::default());
+        let a = bucket(store.clone());
+        let b = bucket(store.clone());
+        a.put(KEY, record("", 2)).await.unwrap();
+        // Node a claims epoch 3. Its PUT leaves the next reads torn, as a
+        // GET that overlaps a versitygw PUT is.
+        let (_, token) = a.get(KEY).await.unwrap().unwrap();
+        *store.tear_next_put.lock().unwrap() = 3;
+        assert!(a
+            .put_cas(KEY, record("a", 3), Some(&token))
+            .await
+            .unwrap()
+            .is_some());
+        // Node b reads during the tear. It must not claim epoch 3 again.
+        let claimed = claim(&b, "b").await;
+        let stored = store.objects.lock().unwrap().get(KEY).unwrap().0.clone();
+        assert_eq!(
+            claimed,
+            None,
+            "node b claimed {claimed:?} over a's epoch 3; the record is now {}",
+            String::from_utf8_lossy(&stored)
+        );
+        assert_eq!(stored, record("a", 3));
+    }
+
+    #[test]
+    fn opaque_etags_are_taken_as_they_come() {
+        run(opaque_etags_are_taken_as_they_come_async());
+    }
+
+    async fn opaque_etags_are_taken_as_they_come_async() {
+        let store = Arc::new(TornStore {
+            opaque: true,
+            ..TornStore::default()
+        });
+        let a = bucket(store.clone());
+        a.put(KEY, record("", 2)).await.unwrap();
+        let started_ms = crate::asyncrt::mono_ms();
+        let (body, _) = a.get(KEY).await.unwrap().unwrap();
+        assert_eq!(body, record("", 2));
+        assert!(crate::asyncrt::mono_ms() - started_ms < 1_000);
+        assert_eq!(a.etags.content_md5.get(), Some(&false));
+    }
+
+    #[test]
+    fn etag_md5_reads_only_plain_md5_etags() {
+        assert_eq!(
+            etag_md5("\"24E3B90C178E9EEBB8BA080F68A22616\"").as_deref(),
+            Some("24e3b90c178e9eebb8ba080f68a22616")
+        );
+        assert_eq!(etag_md5("\"24e3b90c178e9eebb8ba080f68a22616-3\""), None);
+        assert_eq!(etag_md5("0x8DC5A1B2C3D4E5F"), None);
+        assert_eq!(
+            md5_hex([br#"{"node":"","epoch":2}"#.as_slice()]),
+            "24e3b90c178e9eebb8ba080f68a22616"
+        );
+    }
 }
