@@ -13,6 +13,14 @@ a supervisor that restarts the process.
   read.
 - Read-after-write consistency: a read after a successful write must return that
   write.
+- Atomic reads: a read must return the body and the ETag of one version of the
+  object, also while a write of the same key is in progress. celld takes the
+  next ownership epoch from the body and guards its write with the ETag, so a
+  body from one version with the ETag of the next lets a second node win the
+  compare-and-swap for an epoch that is taken. versitygw 1.8.0 with the posix
+  backend answers a read that overlaps a write this way. Where ETags are the
+  MD5 of the body, celld checks every read that guards a conditional write and
+  reads a torn object again; where they are not, celld cannot tell.
 - Ranged reads: a read must return the requested byte range and the bytes from
   that range.
 - For epoch GC (`CELLD_LTX_RETENTION_SECS`) only, list-after-write consistency:
