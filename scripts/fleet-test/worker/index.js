@@ -21,6 +21,19 @@ export class Probe extends DurableObject {
       this.ctx.storage.sql.exec("INSERT OR REPLACE INTO item (id) VALUES (?)", url.searchParams.get("id"));
       return Response.json({ ok: true, cell: id });
     }
+    if (url.pathname.endsWith("/inc")) {
+      // A counter: the answer is the new value, so a value answered twice
+      // is an acknowledged write that another writer of the cell lost.
+      this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+      const n = this.ctx.storage.sql
+        .exec("INSERT INTO counter (id, n) VALUES (1, 1) ON CONFLICT (id) DO UPDATE SET n = n + 1 RETURNING n")
+        .one().n;
+      return Response.json({ n });
+    }
+    if (url.pathname.endsWith("/count")) {
+      this.ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS counter (id INTEGER PRIMARY KEY, n INTEGER NOT NULL)");
+      return Response.json({ n: this.ctx.storage.sql.exec("SELECT n FROM counter WHERE id = 1").toArray()[0]?.n ?? 0 });
+    }
     if (url.pathname.endsWith("/blob")) {
       // One large row: its bytes travel to the followers in one append.
       const text = await request.text();

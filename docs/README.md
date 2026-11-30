@@ -235,7 +235,9 @@ Storage, Tigris, and Azure Blob Storage qualify; Backblaze B2, Hetzner,
 and DigitalOcean Spaces do not. MinIO (community edition) passes the
 storage test but is not qualified for production; do not use
 RELEASE.2025-09-06T17-38-46Z, which rejects the first deploy
-(denoland/celld#162). See [what celld guarantees](guarantees.md).
+(denoland/celld#162). versitygw 1.8.0 (posix) answers a read that overlaps
+a write with the new ETag and the old body; from 0.6.3-fc.7 celld detects
+that and reads again. See [what celld guarantees](guarantees.md).
 
 ## Deploy an application
 

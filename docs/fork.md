@@ -96,7 +96,9 @@ machine against a local S3 server ([versitygw](https://github.com/versity/versit
 path in `VERSITYGW`). It is not part of CI, because CI has no S3 server. Run
 `mesh` and `upgrade` before a release that touches the peer protocol, the
 leases, or the log tier, and `ops` before one that touches deployments, the
-reserved cells (cron, queues, workflows), or the operator routes:
+reserved cells (cron, queues, workflows), or the operator routes. Run
+`coldstart` before one that touches ownership, the bucket client, or
+startup:
 
 ```sh
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh mesh
@@ -104,6 +106,7 @@ VERSITYGW=path/to/versitygw CELLD_UPSTREAM=path/to/celld-0.6.3 \
   CELLD_FC1=path/to/celld-0.6.3-fc.1 scripts/fleet-test.sh upgrade
 VERSITYGW=path/to/versitygw CELLD_PREVIOUS=path/to/previous/celld \
   scripts/fleet-test.sh ops
+VERSITYGW=path/to/versitygw scripts/fleet-test.sh coldstart
 ```
 
 `mesh` starts four nodes in two regions with TLS peer listeners and an
@@ -119,7 +122,10 @@ with a dead-letter queue, a workflow and a Durable Object, checks the
 runs a gradual deployment under load: a canary at 10%, a restart of every
 node, 50%, the promotion, and a second canary that is aborted. It measures
 the share of 3000 request keys at each step and reads every acknowledged
-write back at the end. The header of the script lists the settings. The test freezes and
+write back at the end. `coldstart` stops all four nodes of the `mesh`
+layout one after the other and starts them at the same instant, five
+times, while 48 clients increment 24 counters in Durable Objects and wait
+for the fleet together; a value answered twice fails it. The header of the script lists the settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
 between datacenters.
 
@@ -231,6 +237,107 @@ is not affected.
 
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
+
+### 0.6.3-fc.7
+
+Based on 0.6.3-fc.6. No lease timing, takeover rule, bucket format or peer
+protocol change, so a fleet rolls from fc.6 node by node, and back.
+
+#### Two nodes won one epoch on versitygw
+
+**What was seen.** After a stop and start of every node of a firecell fleet
+on its bundled versitygw bucket, two nodes served one counter Durable
+Object for seconds: values were acknowledged twice, so acknowledged
+increments were lost, and once the two sites kept reading different
+counts. Both nodes logged `restored remote replica` for the cell with the
+same `from` and `to` epoch.
+
+**What happened.** A read of the bucket was not atomic. A GET of `cells/<cell>/own.json` that
+overlaps a PUT of it returns the new ETag with the old body (versitygw
+1.8.0, posix backend; measured with a writer and three readers on one key:
+18,279 of 39,739 reads torn). A claim reads the record, takes the next
+epoch from the body and guards its write with the ETag. The trace of one
+failure, cell record `{"node":"","epoch":2}`:
+
+1. waw-a and waw-b read the record (ETag `24e3…`, the MD5 of that body).
+2. waw-a writes `{"node":"waw-a","epoch":3}` guarded by `24e3…`.
+3. waw-b's write, guarded by `24e3…`, is rejected; the core reads again at
+   once, while waw-a's PUT is still in flight, and gets the old body with
+   the ETag `7fda…`, the MD5 of waw-a's record.
+4. waw-a's write completes: applied. It restores epoch 3.
+5. waw-b writes `{"node":"waw-b","epoch":3}` guarded by `7fda…`: applied,
+   over waw-a's record. It restores epoch 3 from the same chain.
+
+Both own epoch 3 and acknowledge on fleet proofs, which read no record: the
+claim from an unowned record sealed no prior session, so nothing fenced
+waw-a. A rejection followed by an immediate read lands in the tear almost
+every time, so any claim race on one record can end this way: a full stop
+and start (the last node publishes its cells as unowned and every node
+claims them for the same requests), a crash or a partition (every node with
+demand takes over at the same lease deadline), and narrowly a handoff
+(between the release and the adoption).
+
+The decision core is correct for its input: the TLA+ specification and the
+simulator grant a linearizable store, and this read is not linearizable.
+Upstream v0.6.3 shows it the same way; no fork patch caused it. The fork's
+fast restarts (fc.1) and a supervisor that releases held requests in one
+burst make the claims of a full restart concurrent.
+
+**The patch.** `Bucket::get` (`crates/celld/bucket.rs`) checks the body
+against its ETag where ETags are content MD5s (S3 single-part uploads
+without SSE-KMS, R2, MinIO, versitygw). It learns that from its own writes,
+or from one object under `probe/` the first time a read disagrees. A torn
+read is read again, 5 ms doubling to 200 ms, for at most 10 s, then fails
+like any failed read; the first one logs `bucket_read_torn` once per
+client. Every read that guards a conditional write goes through it:
+ownership records, node leases with their folded logs, node-log records,
+the drain token, the deployment pointer. A store with opaque ETags (Azure,
+S3 with SSE-KMS, GCS generations) is read as before.
+
+**Not changed.** The claim, the takeover interlock, the acknowledgement
+rule and the CAS itself. A read costs one MD5 of a body below 1 MiB.
+
+**Limits.** A store that tears reads and has opaque ETags is not detected.
+`docs/guarantees.md` now names atomic reads as a bucket requirement.
+
+**Verify.** `scripts/fleet-test.sh coldstart` (new): 0.6.3-fc.6 had a
+value acknowledged twice in 2 of 5 restarts, this release in 0 of 5. A
+harness with the same layout and more shapes (four nodes, two regions,
+versitygw 1.8.0, 48 clients on 24 counters, `CELLD_TTL_MS=10000`,
+`CELLD_RECOVER_OWN_LEASE=1`, TLS for cross-region peers unless noted)
+counted the restarts with a value acknowledged twice:
+
+| Shape | Release | Restarts with a value acknowledged twice |
+| --- | --- | --- |
+| all stop (`/shutdown`), all start at once, clients return together | 0.6.3 (one region, no peer listener) | 5 of 12 |
+| the same | 0.6.3-fc.1 (one region, no peer listener) | 5 of 9 |
+| the same | 0.6.3-fc.5 | 3 of 3 |
+| the same | 0.6.3-fc.6 | 15 of 33 |
+| the same, 6 s drain before each stop | 0.6.3-fc.6 | 12 of 21 |
+| the same, start 15 s after the last stop (every lease expired) | 0.6.3-fc.6 | 3 of 6 |
+| the same, `CELLD_TTL_MS=4000` | 0.6.3-fc.6 | 1 of 3 |
+| the same, `CELLD_PEER_TLS=all` | 0.6.3-fc.6 | 3 of 6 |
+| the same, one region, no peer listener | 0.6.3-fc.6 | 2 of 6 |
+| the same, `CELLD_RECOVER_OWN_LEASE=0` | 0.6.3-fc.6 | 0 of 3 |
+| all stop with SIGKILL, all start at once | 0.6.3-fc.6 | 0 of 6 |
+| all stop, started 1 s apart, clients follow each node's health | 0.6.3-fc.6 | 0 of 93 |
+| one node SIGKILL, back after 12 s, the others serve | 0.6.3-fc.6 | 4 of 12 |
+| rolling restart, one node at a time | 0.6.3-fc.6 | 0 of 6 |
+| all stop, all start at once, with and without the drain | this release | 0 of 100 |
+| one node SIGKILL, back after 12 s | this release | 0 of 12 |
+
+In each run of the last two shapes, this release logged
+`bucket_read_torn` 7 to 24 times (once per node process) and read again.
+`scripts/fleet-test.sh mesh` (86 of 86 checks), `upgrade` (16 of 16, from
+0.6.3 and 0.6.3-fc.1), `ops` (80 of 80, with 0.6.3-fc.5 as the previous
+release), `scripts/smoke.sh` with the upgrade and rollback check, `cargo
+test` and clippy on Rust 1.100.0 pass. The unit test
+`bucket::torn_read_tests::a_torn_read_does_not_win_a_claimed_epoch` plays
+the interleaving above against a store that tears reads; without the check
+node b claims epoch 3 over node a. A SIGKILL leaves the records
+naming the old processes, which come back under the same names, so no two
+nodes claim one record; staggered starts spread the claims out. Neither is
+a protection, only a narrower window.
 
 ### 0.6.3-fc.6
 
