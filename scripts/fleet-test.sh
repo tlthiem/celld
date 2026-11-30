@@ -21,6 +21,11 @@
 #                                   deployment under load: a canary at 10%, a
 #                                   restart of every node, 50%, the
 #                                   promotion, and a second canary aborted
+#   scripts/fleet-test.sh coldstart four nodes in two regions stop one after
+#                                   the other and start at the same instant,
+#                                   FLEET_TEST_ROUNDS times (default 5), while
+#                                   counters answer every increment: no value
+#                                   may be acknowledged twice
 #
 # Environment:
 #   CELLD             this build (default: target/lab/celld)
@@ -34,6 +39,7 @@
 #   FLEET_TEST_ONLY   mesh: a comma list of tls, hostile, certs,
 #                     balance, drain, sockets, reads, restart, spread, loss,
 #                     tunnel. ops: introspect, gradual
+#   FLEET_TEST_ROUNDS coldstart only: full stops and starts (default 5)
 #   CELLD_PREVIOUS    ops only, optional: a binary of the previous release.
 #                     One node of it joins during a canary and must serve
 #                     the stable version

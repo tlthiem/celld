@@ -18,7 +18,8 @@ try {
   if (mode === "mesh") await (await import("./mesh.mjs")).run();
   else if (mode === "upgrade") await (await import("./upgrade.mjs")).run();
   else if (mode === "ops") await (await import("./ops.mjs")).run();
-  else throw new Error(`unknown mode ${mode}: use mesh, upgrade or ops`);
+  else if (mode === "coldstart") await (await import("./coldstart.mjs")).run();
+  else throw new Error(`unknown mode ${mode}: use mesh, upgrade, ops or coldstart`);
   ok = true;
 } catch (error) {
   console.error(`\n${error.stack ?? error}`);
