@@ -26,6 +26,11 @@
 #                                   FLEET_TEST_ROUNDS times (default 5), while
 #                                   counters answer every increment: no value
 #                                   may be acknowledged twice
+#   scripts/fleet-test.sh outage    three nodes: the bucket stalls under
+#                                   load, every node dies (SIGKILL), the
+#                                   fleet stays down past three lease
+#                                   lifetimes, the nodes start 3 s apart:
+#                                   no value may be acknowledged twice
 #
 # Environment:
 #   CELLD             this build (default: target/lab/celld)
@@ -40,6 +45,8 @@
 #                     balance, drain, sockets, reads, restart, spread, loss,
 #                     tunnel. ops: introspect, gradual
 #   FLEET_TEST_ROUNDS coldstart only: full stops and starts (default 5)
+#   FLEET_TEST_OUTAGE_MS outage only: milliseconds from the kill to the
+#                     first start (default 32000)
 #   CELLD_PREVIOUS    ops only, optional: a binary of the previous release.
 #                     One node of it joins during a canary and must serve
 #                     the stable version

@@ -97,8 +97,8 @@ path in `VERSITYGW`). It is not part of CI, because CI has no S3 server. Run
 `mesh` and `upgrade` before a release that touches the peer protocol, the
 leases, or the log tier, and `ops` before one that touches deployments, the
 reserved cells (cron, queues, workflows), or the operator routes. Run
-`coldstart` before one that touches ownership, the bucket client, or
-startup:
+`coldstart` and `outage` before one that touches ownership, the bucket
+client, startup, or node-log recovery:
 
 ```sh
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh mesh
@@ -107,6 +107,7 @@ VERSITYGW=path/to/versitygw CELLD_UPSTREAM=path/to/celld-0.6.3 \
 VERSITYGW=path/to/versitygw CELLD_PREVIOUS=path/to/previous/celld \
   scripts/fleet-test.sh ops
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh coldstart
+VERSITYGW=path/to/versitygw scripts/fleet-test.sh outage
 ```
 
 `mesh` starts four nodes in two regions with TLS peer listeners and an
@@ -125,7 +126,11 @@ the share of 3000 request keys at each step and reads every acknowledged
 write back at the end. `coldstart` stops all four nodes of the `mesh`
 layout one after the other and starts them at the same instant, five
 times, while 48 clients increment 24 counters in Durable Objects and wait
-for the fleet together; a value answered twice fails it. The header of the script lists the settings. The test freezes and
+for the fleet together; a value answered twice fails it. `outage` stalls
+the bucket under load on three nodes, so acknowledged writes exist only on
+their disks, kills every node, keeps the fleet down for 32 seconds and
+starts the nodes 3 seconds apart; a value answered twice or a declared
+bounded loss fails it. The header of the script lists the settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
 between datacenters.
 
@@ -237,6 +242,44 @@ is not affected.
 
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
+
+### Unreleased
+
+Based on 0.6.3-fc.7. No lease timing, takeover rule, bucket format or peer
+protocol change.
+
+#### Recovery declared a loss over followers that had not started yet
+
+**What was seen.** A six-node fleet on Ceph RGW across three sites lost a
+site; the bucket stalled for 16 s, so the other four nodes acknowledged on
+followers only and then fenced. They ran without a restart policy and stayed
+down. When the lost site returned 60 s later its nodes served the counters
+from the bucket: 12 of 24 counters handed out 16 to 528 values a second time.
+
+**What happened.** Node-log recovery
+(`NodeLogManager::recover_serial`, `crates/celld/node_log.rs`) counted an
+ensemble member as gone when it did not answer and its lease had expired
+more than `max(3 x CELLD_TTL_MS, 20 s)` ago. With every member counted gone
+and no complete witness, it wrote `log/<session>.e<epoch>.loss.json`,
+sealed the log and restored the cells without the writes the members' disks
+held. The followers were down, not gone. The same rule fires with a
+restarting supervisor after any outage longer than the grace: the first
+node to start recovers its predecessor's log while its followers have not
+started yet. `scripts/fleet-test.sh outage` (new) shows it on 0.6.3-fc.7:
+the first node declared the loss and 54 values were acknowledged twice;
+with an 8 s outage the same build passes.
+
+**The patch.** Only an answer settles a member's fate. A member without a
+lease record or without an answer is `Unknown` however old its lease, and
+recovery waits (`log_tier::recovery_verdict`, `crates/logic/log_tier.rs`).
+A loss is declared only when every member answered that it does not hold
+the fragment. `docs/guarantees.md` names the two ways to give up on a
+follower that will not come back.
+
+**Verify.** `scripts/fleet-test.sh outage`: the first node fails one
+recovery attempt, then recovers 440 entries from the followers that started
+3 s later; no value acknowledged twice. `cargo test -p celld-logic --test
+log_recovery` pins the verdict.
 
 ### 0.6.3-fc.7
 

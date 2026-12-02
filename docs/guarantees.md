@@ -241,10 +241,26 @@ active (before its first fleet proof), at least one current follower must
 return its complete retained range, or the activation fails and keeps the
 recovery requirement.
 
+Only a follower's answer decides its fate. Without a complete follower,
+recovery records a bounded loss (`log/<session>.e<epoch>.loss.json`) when
+every follower answers that it does not hold the fragment, for example a
+node restarted under the same `CELLD_NODE` with an empty data directory. A
+follower that does not answer keeps recovery waiting, however long ago its
+lease expired: its disk can hold the only copy of an acknowledged write and
+come back later, as after a power loss of the whole fleet. Up to 0.6.3-fc.7
+recovery took a follower that had not answered for three lease lifetimes
+(at least 20 seconds) after its lease expired for gone.
+
+To give up on a follower that will not come back, start a node under its
+`CELLD_NODE` with an empty data directory, or write a released record for
+each affected cell as [the ownership record](#the-ownership-record)
+describes. Both discard the writes that only that follower held.
+
 Recovery has these limits:
 
-- A follower's HTTP error does not prove its data is absent, even when its
-  lease has expired, so persistent errors can block recovery and startup.
+- A follower that does not answer, or answers with an HTTP error, does not
+  prove its data is absent, even when its lease expired long ago, so a
+  follower that stays down or keeps failing blocks recovery and startup.
 - A restarted follower cannot certify a range with a damaged batch or a gap
   until valid data covers it.
 - An older node's entries-only tail (`CLT1`) proves neither completeness nor
