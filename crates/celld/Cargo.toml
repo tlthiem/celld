@@ -1,6 +1,6 @@
 [package]
 name = "celld"
-version = "0.6.3-fc.7"
+version = "0.6.3-fc.8"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
