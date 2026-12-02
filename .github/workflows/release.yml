@@ -48,9 +48,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          # macos-15 arm64 runners went unassigned for hours on 2026-12-02 (capacity); macos-14 is retired.
-          - runner: macos-26
-            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -170,8 +167,7 @@ jobs:
           cd assets
           for target in \
             x86_64-unknown-linux-gnu \
-            aarch64-unknown-linux-gnu \
-            aarch64-apple-darwin; do
+            aarch64-unknown-linux-gnu; do
             test -f "celld-$target.gz"
           done
 
@@ -218,6 +214,59 @@ jobs:
             --title "$tag" \
             --notes-file /tmp/notes.md \
             assets/*
+
+  # The macOS binary attaches to the draft (or the published release) on its
+  # own: macOS arm64 runners went unassigned for hours on 2026-12-02, and the
+  # fleets run Linux. Rerun this job to add the asset later.
+  build-celld-darwin:
+    name: Build celld aarch64-apple-darwin
+    if: github.event_name != 'release'
+    needs:
+      - draft-release
+    runs-on: macos-15
+    timeout-minutes: 90
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+          cargo build --release --locked
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          target/release/celld --version | grep -F "$version"
+
+      - name: Smoke test
+        run: |
+          set -euo pipefail
+          npm install --no-save --prefix "$RUNNER_TEMP/esbuild" "esbuild@$ESBUILD_VERSION"
+          CELLD_ESBUILD="$RUNNER_TEMP/esbuild/node_modules/.bin/esbuild" \
+            scripts/smoke.sh target/release/celld
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          gzip -9 -n -c target/release/celld > out/celld-aarch64-apple-darwin.gz
+
+      - name: Attest build provenance
+        if: github.event.repository.visibility == 'public'
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: out/celld-aarch64-apple-darwin.gz
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' crates/celld/Cargo.toml | head -1)
+          gh release upload "v$version" out/celld-aarch64-apple-darwin.gz --clobber
 
   build-container:
     # Static name so a skipped run shows "Build container" instead of the
