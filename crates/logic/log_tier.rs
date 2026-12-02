@@ -281,6 +281,52 @@ pub fn takeover_gate(record: Option<&LogRecord>) -> TakeoverGate {
     }
 }
 
+/// What one recovery pass learned about one member of a dead session's
+/// ensemble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemberEvidence {
+    /// It sealed and returned the complete retained range of the record's
+    /// fragment.
+    Witness,
+    /// It answered, and the answer shows it does not hold the record's
+    /// fragment complete: another fragment epoch (a fresh disk under a reused
+    /// name), or a retained range it reports incomplete.
+    Absent,
+    /// Its fate is open: no answer, an error, or an answer without range
+    /// evidence. A member that does not answer can hold the only copy of an
+    /// acknowledged write on a disk that boots later, however long ago its
+    /// lease expired: after an outage longer than any fixed grace the
+    /// followers start after the first node, and their disks are intact.
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryVerdict {
+    /// Fold the witnesses' tails and the retained bundles, then seal.
+    Seal,
+    /// A member that can hold acknowledged writes has not answered: do not
+    /// seal, retry later.
+    Wait,
+    /// Every member answered and none holds the fragment: write the loss
+    /// record, then fold what the bucket holds and seal.
+    DeclareLoss,
+}
+
+/// May recovery seal a dead session's log? One complete witness is enough
+/// (write-all), and a log that never credited a fleet acknowledgement has
+/// nothing outside the bucket. Without a witness, only answers decide: a
+/// loss is declared when every member answered, never because a member
+/// stayed silent.
+pub fn recovery_verdict(may_have_fleet_acks: bool, members: &[MemberEvidence]) -> RecoveryVerdict {
+    if !may_have_fleet_acks || members.is_empty() || members.contains(&MemberEvidence::Witness) {
+        RecoveryVerdict::Seal
+    } else if members.contains(&MemberEvidence::Unknown) {
+        RecoveryVerdict::Wait
+    } else {
+        RecoveryVerdict::DeclareLoss
+    }
+}
+
 /// What the maintenance loop must do with its OWN session's record before
 /// it may open a fleet ensemble. The record is keyed by (node,
 /// generation), so the only record this session can ever read here is one

@@ -5117,41 +5117,24 @@ impl NodeLogManager {
 
             let now = crate::ownership_store::now_ms();
             let pass_started = mono_ms();
-            let mut complete_witnesses = 0_usize;
-            // A member is CONCLUSIVE when its fate is known: lease provably
-            // expired and unreachable, reachable with a different fragment
-            // epoch, or reachable with an explicitly incomplete retained
-            // range. A failed tail or an old response without that range is
-            // inconclusive. Only a fully conclusive, witness-free epoch with
-            // possible fleet acknowledgements may declare bounded loss.
-            let mut inconclusive = 0_usize;
+            // One piece of evidence per member, and `recovery_verdict`
+            // decides. Only an answer settles a member's fate: a member that
+            // does not answer stays Unknown however long ago its lease
+            // expired. Up to 0.6.3-fc.7 a member silent 3 x TTL past its
+            // expiry counted as gone, so after a longer outage the first
+            // node to start declared a loss over followers that started
+            // seconds later with the acknowledged writes on their disks.
+            let mut evidence: Vec<log_tier::MemberEvidence> =
+                Vec::with_capacity(record.ensemble.len());
             let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
-            // "A blink is not death" applies to loss declaration too: a
-            // member whose lease merely lapsed (a restart, a fleet-wide
-            // power cycle) is NOT conclusively gone — its fsync'd fragments
-            // boot back in seconds, and declaring loss against boot order
-            // would discard acked writes sitting intact on disk — so a
-            // 3x-TTL grace applies to MEMBER fate here, unrelated to the
-            // sweep (which, under the fold, judges the record's own
-            // published expiry with no grace).
-            let grace_ms = (self.ownership.lease_ttl_ms() * 3).max(20_000);
             for member in &record.ensemble {
                 self.beat_claim(dead, &mut beat).await?;
-                let lease = self.ownership.read_node_lease(member).await;
-                let lease_live = matches!(&lease, Ok(Some(lease)) if lease.expires_ms > now);
-                let lease_long_dead = matches!(
-                    &lease,
-                    Ok(Some(lease)) if lease.expires_ms.saturating_add(grace_ms) < now
-                );
-                let addr = match lease {
-                    Ok(Some(lease)) => Some(lease.addr),
-                    _ => None,
-                };
-                let Some(addr) = addr else {
-                    if lease_live || !lease_long_dead {
-                        inconclusive += 1;
+                let addr = match self.ownership.read_node_lease(member).await {
+                    Ok(Some(lease)) => lease.addr,
+                    _ => {
+                        evidence.push(log_tier::MemberEvidence::Unknown);
+                        continue;
                     }
-                    continue;
                 };
                 let seal = SealReq {
                     leader: dead.to_string(),
@@ -5162,16 +5145,12 @@ impl NodeLogManager {
                     .await
                 {
                     Ok(sealed) => sealed,
-                    Err(error) => {
+                    Err(_) => {
                         // Startup serves follower requests before it renews
-                        // the lease. An HTTP error proves a response, not a
-                        // missing fragment: a transient scan failure on an
-                        // expired member must not seal away its intact rows.
-                        let answered = error.downcast_ref::<PeerHttpError>().is_some()
-                            || error.downcast_ref::<serde_json::Error>().is_some();
-                        if answered || lease_live || !lease_long_dead {
-                            inconclusive += 1;
-                        }
+                        // the lease, and a host can boot minutes after its
+                        // lease expired. Neither an error answer nor a
+                        // refused connection proves a missing fragment.
+                        evidence.push(log_tier::MemberEvidence::Unknown);
                         continue;
                     }
                 };
@@ -5187,7 +5166,7 @@ impl NodeLogManager {
                         // seal claims an empty or different fragment. Do not
                         // turn missing evidence into conclusive amnesia through
                         // the failed-read classifier below.
-                        inconclusive += 1;
+                        evidence.push(log_tier::MemberEvidence::Unknown);
                         warn!(
                             member,
                             dead,
@@ -5214,9 +5193,11 @@ impl NodeLogManager {
                             %error,
                             "recovery could not read a sealed member's tail"
                         );
-                        if held_fragment_epoch == record.epoch {
-                            inconclusive += 1;
-                        }
+                        evidence.push(if held_fragment_epoch == record.epoch {
+                            log_tier::MemberEvidence::Unknown
+                        } else {
+                            log_tier::MemberEvidence::Absent
+                        });
                         continue;
                     }
                 };
@@ -5225,7 +5206,7 @@ impl NodeLogManager {
                 // but it does not prove that every retained sequence is still
                 // readable. The seal and tail responses must describe the same
                 // range, and the ranged tail must certify its own complete read.
-                // A legacy response was kept inconclusive above, so it cannot
+                // A legacy response was kept Unknown above, so it cannot
                 // certify recovery or declare loss.
                 if held_fragment_epoch == record.epoch {
                     match sealed.base {
@@ -5237,7 +5218,7 @@ impl NodeLogManager {
                                 && sealed.fragment_epoch == held_fragment_epoch
                                 && tail_covers_sealed_range(base, sealed.end, &tail.entries) =>
                         {
-                            complete_witnesses += 1;
+                            evidence.push(log_tier::MemberEvidence::Witness);
                         }
                         Some(base)
                             if tail.range.fragment_epoch == held_fragment_epoch
@@ -5250,6 +5231,7 @@ impl NodeLogManager {
                                         &tail.entries,
                                     )) =>
                         {
+                            evidence.push(log_tier::MemberEvidence::Absent);
                             warn!(
                                 dead,
                                 member,
@@ -5259,7 +5241,7 @@ impl NodeLogManager {
                             );
                         }
                         Some(base) => {
-                            inconclusive += 1;
+                            evidence.push(log_tier::MemberEvidence::Unknown);
                             warn!(
                                 dead,
                                 member,
@@ -5273,13 +5255,15 @@ impl NodeLogManager {
                             );
                         }
                         None => {
-                            inconclusive += 1;
+                            evidence.push(log_tier::MemberEvidence::Unknown);
                             warn!(
                                 dead,
                                 member, "sealed follower did not report its retained range"
                             );
                         }
                     }
+                } else {
+                    evidence.push(log_tier::MemberEvidence::Absent);
                 }
                 for entry in tail.entries {
                     gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
@@ -5297,35 +5281,41 @@ impl NodeLogManager {
             // verdict rests on the members alone, so it is reached before
             // the bundle drain: a pass that must refuse to seal refuses
             // before it reads the session, not after.
-            if complete_witnesses == 0 && may_have_fleet_acks && !record.ensemble.is_empty() {
-                anyhow::ensure!(
-                    inconclusive == 0,
+            match log_tier::recovery_verdict(may_have_fleet_acks, &evidence) {
+                log_tier::RecoveryVerdict::Seal => {}
+                log_tier::RecoveryVerdict::Wait => anyhow::bail!(
                     "node-log recovery for {dead}: no complete true witness among {:?} and \
-                     {inconclusive} member(s) undecided; refusing to seal while \
+                     {} member(s) undecided; refusing to seal while \
                      member state remains unverified",
-                    record.ensemble
-                );
-                let loss = serde_json::json!({
-                    "leader": dead,
-                    "epoch": record.epoch,
-                    "declared_at_ms": now,
-                    "declared_by": self.node,
-                    "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
-                    "note": "no complete true witness survived; acked writes within the \
-                             final flush window may be unrecovered",
-                });
-                self.bucket
-                    .put(
-                        &format!("log/{dead}.e{}.loss.json", record.epoch),
-                        serde_json::to_vec(&loss)?,
-                    )
-                    .await?;
-                warn!(
-                    dead,
-                    epoch = record.epoch,
-                    "declared bounded loss: no complete true witness for an active log; \
-                     recovery record written"
-                );
+                    record.ensemble,
+                    evidence
+                        .iter()
+                        .filter(|fate| **fate == log_tier::MemberEvidence::Unknown)
+                        .count()
+                ),
+                log_tier::RecoveryVerdict::DeclareLoss => {
+                    let loss = serde_json::json!({
+                        "leader": dead,
+                        "epoch": record.epoch,
+                        "declared_at_ms": now,
+                        "declared_by": self.node,
+                        "ensemble": record.ensemble.iter().collect::<Vec<_>>(),
+                        "note": "no complete true witness survived; acked writes within the \
+                                 final flush window may be unrecovered",
+                    });
+                    self.bucket
+                        .put(
+                            &format!("log/{dead}.e{}.loss.json", record.epoch),
+                            serde_json::to_vec(&loss)?,
+                        )
+                        .await?;
+                    warn!(
+                        dead,
+                        epoch = record.epoch,
+                        "declared bounded loss: no complete true witness for an active log; \
+                         recovery record written"
+                    );
+                }
             }
             // The dead leader's un-drained bundles are bucket-durable
             // coverage that recovery folds into the per-cell prefixes —
