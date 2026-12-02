@@ -48,7 +48,8 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-15
+          # macos-15 arm64 runners went unassigned for hours on 2026-12-02 (capacity).
+          - runner: macos-14
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
