@@ -300,6 +300,96 @@ const RECOVERY_UPLOAD_CONCURRENCY: usize = 32;
 /// cell has rows in, instead of one for the whole session; a session under
 /// the budget folds exactly as before.
 const RECOVERY_GATHER_WINDOW_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Members a recovery pass asks at once. An ensemble has one to three
+/// members, so every member is asked at once; the bound only keeps a larger
+/// ensemble from opening a connection to each of them in the same instant.
+const RECOVERY_MEMBER_CONCURRENCY: usize = 8;
+
+/// What one member of a dead session's ensemble answered a recovery pass.
+struct MemberAnswer {
+    evidence: log_tier::MemberEvidence,
+    /// The tail it returned, in sequence order; empty without a readable
+    /// ranged tail.
+    entries: Vec<Entry>,
+}
+
+impl MemberAnswer {
+    fn bare(evidence: log_tier::MemberEvidence) -> Self {
+        Self {
+            evidence,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// One recovery pass's member queries, at most
+/// `RECOVERY_MEMBER_CONCURRENCY` at once, collected until
+/// `recovery_verdict_early` decides. Each slot belongs to one query in the
+/// order given. A query still outstanding at the decision is dropped with
+/// the gather, which cancels its request, and keeps `None`, so nothing it
+/// would answer later reaches the pass.
+struct MemberGather<Pending> {
+    answers: Vec<Option<MemberAnswer>>,
+    outstanding: usize,
+    pending: Pending,
+}
+
+fn gather_members<Query>(
+    queries: Vec<Query>,
+) -> MemberGather<impl futures_util::Stream<Item = (usize, MemberAnswer)> + Unpin>
+where
+    Query: std::future::Future<Output = MemberAnswer>,
+{
+    MemberGather {
+        answers: std::iter::repeat_with(|| None)
+            .take(queries.len())
+            .collect(),
+        outstanding: queries.len(),
+        pending: futures_util::stream::iter(
+            queries
+                .into_iter()
+                .enumerate()
+                .map(|(slot, query)| async move { (slot, query.await) }),
+        )
+        .buffer_unordered(RECOVERY_MEMBER_CONCURRENCY),
+    }
+}
+
+impl<Pending> MemberGather<Pending>
+where
+    Pending: futures_util::Stream<Item = (usize, MemberAnswer)> + Unpin,
+{
+    /// The verdict once the answers in hand decide it.
+    fn verdict(&self, may_have_fleet_acks: bool) -> Option<log_tier::RecoveryVerdict> {
+        let answered: Vec<log_tier::MemberEvidence> = self
+            .answers
+            .iter()
+            .flatten()
+            .map(|answer| answer.evidence)
+            .collect();
+        log_tier::recovery_verdict_early(may_have_fleet_acks, &answered, self.outstanding)
+    }
+
+    /// Wait for the next answer, or until `tick` fires so the caller can
+    /// beat its recovery claim while a silent member holds the pass.
+    async fn next_or(&mut self, tick: crate::asyncrt::Sleep) {
+        let next = crate::asyncrt::select_biased! {
+            "an answer that arrives with the heartbeat tick is taken first; the caller beats next";
+            next = futures_util::StreamExt::next(&mut self.pending) => next,
+            _ = tick => None,
+        };
+        if let Some((slot, answer)) = next {
+            self.answers[slot] = Some(answer);
+            self.outstanding -= 1;
+        }
+    }
+
+    fn into_answers(self) -> Vec<Option<MemberAnswer>> {
+        self.answers
+    }
+}
+
 /// Per-cell coverage reads of the graceful seal and the uncovered-row scan
 /// stay below a small fleet's cell count, so a close does not fan out one
 /// listing per cell at once.
@@ -4800,9 +4890,9 @@ impl NodeLogManager {
     }
 
     /// Node-log recovery, the model's StartRecovery/SealFollower/
-    /// FinishRecovery in one pass: fence via CAS, seal every reachable
-    /// member, gather their tails, require one matching member to return its
-    /// complete retained range, upload each entry to the exact per-cell key
+    /// FinishRecovery in one pass: fence via CAS, seal the members at once
+    /// and gather their tails until one matching member returns its
+    /// complete retained range (or every member answered), upload each entry to the exact per-cell key
     /// the dead leader would have used, and CAS the record sealed. Every step
     /// is a CAS or an idempotent PUT, so racing recoverers re-run harmlessly.
     /// Upload gathered rows into the per-cell layout: grouped per
@@ -4970,6 +5060,135 @@ impl NodeLogManager {
         Ok(())
     }
 
+    /// Seal one member of a dead session's ensemble and read its tail: the
+    /// member's evidence for `recovery_verdict` and the entries it returned.
+    async fn query_member(&self, dead: &str, epoch: u64, member: &str) -> MemberAnswer {
+        let addr = match self.ownership.read_node_lease(member).await {
+            Ok(Some(lease)) => lease.addr,
+            _ => return MemberAnswer::bare(log_tier::MemberEvidence::Unknown),
+        };
+        let seal = SealReq {
+            leader: dead.to_string(),
+            epoch,
+        };
+        let sealed = match self
+            .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
+            .await
+        {
+            Ok(sealed) => sealed,
+            // Startup serves follower requests before it renews the lease,
+            // and a host can boot minutes after its lease expired. Neither
+            // an error answer nor a refused connection proves a missing
+            // fragment.
+            Err(_) => return MemberAnswer::bare(log_tier::MemberEvidence::Unknown),
+        };
+        let held_fragment_epoch = sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
+        let tail = TailReq {
+            leader: dead.to_string(),
+        };
+        let mut tail = match self.post_tail(member, &addr, &tail).await {
+            Ok(TailReply::Ranged(tail)) => tail,
+            Ok(TailReply::Legacy { .. }) => {
+                // A legacy body has no retained range, even when the seal
+                // claims an empty or different fragment. Do not turn
+                // missing evidence into conclusive amnesia through the
+                // failed-read classifier below.
+                warn!(
+                    member,
+                    dead, epoch, "recovery received a legacy tail without range evidence"
+                );
+                return MemberAnswer::bare(log_tier::MemberEvidence::Unknown);
+            }
+            Err(error) => {
+                // The seal answer and the fragment are TWO requests, and
+                // only the second carries the data. Counting the witness on
+                // the first let a fragment this pass never read satisfy the
+                // certify guard: recovery sealed the record as "the bucket
+                // is complete" while the acked frames sat fsync'd on a
+                // member that had just answered, and the fragment GC then
+                // deleted the last copy. A member that sealed has a live
+                // disk, so its fate is open, not conclusive — it joins the
+                // loud retry instead.
+                warn!(
+                    member,
+                    dead,
+                    epoch,
+                    %error,
+                    "recovery could not read a sealed member's tail"
+                );
+                return MemberAnswer::bare(if held_fragment_epoch == epoch {
+                    log_tier::MemberEvidence::Unknown
+                } else {
+                    log_tier::MemberEvidence::Absent
+                });
+            }
+        };
+        tail.entries.sort_by_key(|entry| entry.seq);
+        // A matching fragment epoch identifies the right fragment, but it
+        // does not prove that every retained sequence is still readable. The
+        // seal and tail responses must describe the same range, and the
+        // ranged tail must certify its own complete read. A legacy response
+        // was kept Unknown above, so it cannot certify recovery or declare
+        // loss.
+        let evidence = if held_fragment_epoch == epoch {
+            match sealed.base {
+                Some(base)
+                    if tail.range.fragment_epoch == held_fragment_epoch
+                        && tail.range.base == base
+                        && tail.range.end == sealed.end
+                        && tail.range.complete
+                        && sealed.fragment_epoch == held_fragment_epoch
+                        && tail_covers_sealed_range(base, sealed.end, &tail.entries) =>
+                {
+                    log_tier::MemberEvidence::Witness
+                }
+                Some(base)
+                    if tail.range.fragment_epoch == held_fragment_epoch
+                        && tail.range.base == base
+                        && tail.range.end == sealed.end
+                        && (!tail.range.complete
+                            || !tail_covers_sealed_range(base, sealed.end, &tail.entries)) =>
+                {
+                    warn!(
+                        dead,
+                        member,
+                        base,
+                        end = sealed.end,
+                        "sealed follower returned an incomplete tail"
+                    );
+                    log_tier::MemberEvidence::Absent
+                }
+                Some(base) => {
+                    warn!(
+                        dead,
+                        member,
+                        base,
+                        end = sealed.end,
+                        tail_epoch = tail.range.fragment_epoch,
+                        tail_base = tail.range.base,
+                        tail_end = tail.range.end,
+                        tail_complete = tail.range.complete,
+                        "sealed follower returned inconsistent tail metadata"
+                    );
+                    log_tier::MemberEvidence::Unknown
+                }
+                None => {
+                    warn!(
+                        dead,
+                        member, "sealed follower did not report its retained range"
+                    );
+                    log_tier::MemberEvidence::Unknown
+                }
+            }
+        } else {
+            log_tier::MemberEvidence::Absent
+        };
+        MemberAnswer {
+            evidence,
+            entries: tail.entries,
+        }
+    }
+
     async fn recover_serial(&self, dead: &str, mode: RecoverMode) -> anyhow::Result<()> {
         let stale_after_ms = RECOVERY_CLAIM_TTL.as_millis() as u64;
         for _attempt in 0..5 {
@@ -5124,148 +5343,41 @@ impl NodeLogManager {
             // expiry counted as gone, so after a longer outage the first
             // node to start declared a loss over followers that started
             // seconds later with the acknowledged writes on their disks.
-            let mut evidence: Vec<log_tier::MemberEvidence> =
-                Vec::with_capacity(record.ensemble.len());
-            let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
-            for member in &record.ensemble {
+            //
+            // The members are asked at once, and the pass goes on as soon
+            // as `recovery_verdict_early` decides: a complete witness seals
+            // whatever the others would answer. Up to 0.6.3-fc.8 they were
+            // asked one after the other, and a member on a lost site that
+            // accepts no connection held every pass for the whole peer
+            // request timeout (members_ms=10122 on a three-site fleet).
+            let queries = record
+                .ensemble
+                .iter()
+                .map(|member| self.query_member(dead, record.epoch, member))
+                .collect::<Vec<_>>();
+            let mut members = gather_members(queries);
+            while members.verdict(may_have_fleet_acks).is_none() {
                 self.beat_claim(dead, &mut beat).await?;
-                let addr = match self.ownership.read_node_lease(member).await {
-                    Ok(Some(lease)) => lease.addr,
-                    _ => {
-                        evidence.push(log_tier::MemberEvidence::Unknown);
-                        continue;
-                    }
+                members
+                    .next_or(crate::asyncrt::sleep(RECOVERY_HEARTBEAT))
+                    .await;
+            }
+            let answers = members.into_answers();
+            let members_outstanding = answers.iter().filter(|answer| answer.is_none()).count();
+            // A member still outstanding counts as Unknown: the early
+            // verdict stopped only because a witness makes that irrelevant.
+            // Entries fold in ensemble order, as when every member answered
+            // in turn; a member outstanding at the decision contributes
+            // nothing, and its late answer never reaches this pass.
+            let mut evidence: Vec<log_tier::MemberEvidence> = Vec::with_capacity(answers.len());
+            let mut gathered: BTreeMap<(String, u64, u64), Vec<u8>> = BTreeMap::new();
+            for answer in answers {
+                let Some(answer) = answer else {
+                    evidence.push(log_tier::MemberEvidence::Unknown);
+                    continue;
                 };
-                let seal = SealReq {
-                    leader: dead.to_string(),
-                    epoch: record.epoch,
-                };
-                let sealed = match self
-                    .post::<_, SealResp>(member, &addr, "/peer/log/seal", &seal)
-                    .await
-                {
-                    Ok(sealed) => sealed,
-                    Err(_) => {
-                        // Startup serves follower requests before it renews
-                        // the lease, and a host can boot minutes after its
-                        // lease expired. Neither an error answer nor a
-                        // refused connection proves a missing fragment.
-                        evidence.push(log_tier::MemberEvidence::Unknown);
-                        continue;
-                    }
-                };
-                let held_fragment_epoch =
-                    sealed.held_fragment_epoch.unwrap_or(sealed.fragment_epoch);
-                let tail = TailReq {
-                    leader: dead.to_string(),
-                };
-                let mut tail = match self.post_tail(member, &addr, &tail).await {
-                    Ok(TailReply::Ranged(tail)) => tail,
-                    Ok(TailReply::Legacy { .. }) => {
-                        // A legacy body has no retained range, even when the
-                        // seal claims an empty or different fragment. Do not
-                        // turn missing evidence into conclusive amnesia through
-                        // the failed-read classifier below.
-                        evidence.push(log_tier::MemberEvidence::Unknown);
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            "recovery received a legacy tail without range evidence"
-                        );
-                        continue;
-                    }
-                    Err(error) => {
-                        // The seal answer and the fragment are TWO requests,
-                        // and only the second carries the data. Counting the
-                        // witness on the first let a fragment this pass never
-                        // read satisfy the certify guard: recovery sealed the
-                        // record as "the bucket is complete" while the acked
-                        // frames sat fsync'd on a member that had just
-                        // answered, and the fragment GC then deleted the last
-                        // copy. A member that sealed has a live disk, so its
-                        // fate is open, not conclusive — it joins the loud
-                        // retry instead.
-                        warn!(
-                            member,
-                            dead,
-                            epoch = record.epoch,
-                            %error,
-                            "recovery could not read a sealed member's tail"
-                        );
-                        evidence.push(if held_fragment_epoch == record.epoch {
-                            log_tier::MemberEvidence::Unknown
-                        } else {
-                            log_tier::MemberEvidence::Absent
-                        });
-                        continue;
-                    }
-                };
-                tail.entries.sort_by_key(|entry| entry.seq);
-                // A matching fragment epoch identifies the right fragment,
-                // but it does not prove that every retained sequence is still
-                // readable. The seal and tail responses must describe the same
-                // range, and the ranged tail must certify its own complete read.
-                // A legacy response was kept Unknown above, so it cannot
-                // certify recovery or declare loss.
-                if held_fragment_epoch == record.epoch {
-                    match sealed.base {
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && tail.range.complete
-                                && sealed.fragment_epoch == held_fragment_epoch
-                                && tail_covers_sealed_range(base, sealed.end, &tail.entries) =>
-                        {
-                            evidence.push(log_tier::MemberEvidence::Witness);
-                        }
-                        Some(base)
-                            if tail.range.fragment_epoch == held_fragment_epoch
-                                && tail.range.base == base
-                                && tail.range.end == sealed.end
-                                && (!tail.range.complete
-                                    || !tail_covers_sealed_range(
-                                        base,
-                                        sealed.end,
-                                        &tail.entries,
-                                    )) =>
-                        {
-                            evidence.push(log_tier::MemberEvidence::Absent);
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                "sealed follower returned an incomplete tail"
-                            );
-                        }
-                        Some(base) => {
-                            evidence.push(log_tier::MemberEvidence::Unknown);
-                            warn!(
-                                dead,
-                                member,
-                                base,
-                                end = sealed.end,
-                                tail_epoch = tail.range.fragment_epoch,
-                                tail_base = tail.range.base,
-                                tail_end = tail.range.end,
-                                tail_complete = tail.range.complete,
-                                "sealed follower returned inconsistent tail metadata"
-                            );
-                        }
-                        None => {
-                            evidence.push(log_tier::MemberEvidence::Unknown);
-                            warn!(
-                                dead,
-                                member, "sealed follower did not report its retained range"
-                            );
-                        }
-                    }
-                } else {
-                    evidence.push(log_tier::MemberEvidence::Absent);
-                }
-                for entry in tail.entries {
+                evidence.push(answer.evidence);
+                for entry in answer.entries {
                     gathered.insert((entry.cell, entry.cell_epoch, entry.txid), entry.bytes);
                 }
             }
@@ -5491,6 +5603,7 @@ impl NodeLogManager {
                     entries = count,
                     pass = _attempt,
                     members_ms,
+                    members_outstanding,
                     bundles_read,
                     windows = window_count,
                     gathered_bytes,
@@ -7176,6 +7289,201 @@ impl NodeLogManager {
             uploaded, "folded a quietly stranded tail before reactivation"
         );
         Ok(())
+    }
+}
+
+// Fork addition (tlthiem/celld): the recovery pass's member gather. The
+// gather takes its tick as an argument, so these run on a plain Tokio
+// runtime outside the execution boundary.
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod member_gather_tests {
+    use super::*;
+    use log_tier::MemberEvidence::{Absent, Unknown, Witness};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+    use std::time::Duration;
+
+    type Query = std::pin::Pin<Box<dyn std::future::Future<Output = MemberAnswer> + Send>>;
+
+    fn run<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    fn entry(txid: u64) -> Entry {
+        Entry {
+            seq: txid,
+            cell: "Probe:x".to_string(),
+            cell_epoch: 1,
+            txid,
+            bytes: vec![txid as u8],
+        }
+    }
+
+    fn answers_after(ms: u64, evidence: log_tier::MemberEvidence, txids: &[u64]) -> Query {
+        let entries = txids.iter().copied().map(entry).collect();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            MemberAnswer { evidence, entries }
+        })
+    }
+
+    /// A member whose connection hangs: it never answers. `dropped` turns
+    /// true when the pass lets go of it, as reqwest cancels a dropped call.
+    fn silent(dropped: Arc<AtomicBool>) -> Query {
+        struct Guard(Arc<AtomicBool>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        Box::pin(async move {
+            let _guard = Guard(dropped);
+            std::future::pending::<MemberAnswer>().await
+        })
+    }
+
+    fn tick(ms: u64) -> crate::asyncrt::Sleep {
+        Box::pin(tokio::time::sleep(Duration::from_millis(ms)))
+    }
+
+    /// The loop of `recover_serial`, with a counter for the claim beats.
+    async fn gather(
+        queries: Vec<Query>,
+        may_have_fleet_acks: bool,
+        tick_ms: u64,
+        beats: &AtomicUsize,
+    ) -> (Option<log_tier::RecoveryVerdict>, Vec<Option<MemberAnswer>>) {
+        let mut members = gather_members(queries);
+        while members.verdict(may_have_fleet_acks).is_none() {
+            beats.fetch_add(1, Ordering::SeqCst);
+            members.next_or(tick(tick_ms)).await;
+        }
+        let verdict = members.verdict(may_have_fleet_acks);
+        (verdict, members.into_answers())
+    }
+
+    fn fates(answers: &[Option<MemberAnswer>]) -> Vec<Option<log_tier::MemberEvidence>> {
+        answers
+            .iter()
+            .map(|answer| answer.as_ref().map(|answer| answer.evidence))
+            .collect()
+    }
+
+    // A real three-site fleet lost a site. Each dead log had a member on the
+    // lost site, whose connection hung, and a complete witness on a
+    // surviving one; the pass waited 10 s for the silent member first.
+    #[test]
+    fn a_witness_ends_the_pass_without_the_silent_member() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let beats = AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let (verdict, answers) = run(gather(
+            vec![silent(dropped.clone()), answers_after(5, Witness, &[1, 2])],
+            true,
+            5_000,
+            &beats,
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(verdict, Some(log_tier::RecoveryVerdict::Seal));
+        assert_eq!(fates(&answers), vec![None, Some(Witness)]);
+        assert_eq!(answers[1].as_ref().unwrap().entries.len(), 2);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the silent call is cancelled"
+        );
+    }
+
+    #[test]
+    fn an_answer_after_the_witness_does_not_reach_the_pass() {
+        let beats = AtomicUsize::new(0);
+        let (verdict, answers) = run(gather(
+            vec![
+                answers_after(200, Absent, &[1, 2, 3, 4]),
+                answers_after(5, Witness, &[1, 2]),
+            ],
+            true,
+            5_000,
+            &beats,
+        ));
+        assert_eq!(verdict, Some(log_tier::RecoveryVerdict::Seal));
+        assert_eq!(fates(&answers), vec![None, Some(Witness)]);
+    }
+
+    #[test]
+    fn without_a_witness_the_pass_waits_for_every_member() {
+        let beats = AtomicUsize::new(0);
+        let (verdict, answers) = run(gather(
+            vec![
+                answers_after(60, Unknown, &[]),
+                answers_after(5, Absent, &[1]),
+            ],
+            true,
+            5_000,
+            &beats,
+        ));
+        assert_eq!(verdict, Some(log_tier::RecoveryVerdict::Wait));
+        assert_eq!(fates(&answers), vec![Some(Unknown), Some(Absent)]);
+        let (verdict, _) = run(gather(
+            vec![
+                answers_after(60, Absent, &[]),
+                answers_after(5, Absent, &[1]),
+            ],
+            true,
+            5_000,
+            &beats,
+        ));
+        assert_eq!(verdict, Some(log_tier::RecoveryVerdict::DeclareLoss));
+    }
+
+    // Without a witness a silent member holds the pass until its call times
+    // out; the claim must keep beating meanwhile.
+    #[test]
+    fn a_silent_member_without_a_witness_keeps_the_claim_beating() {
+        let dropped = Arc::new(AtomicBool::new(false));
+        let beats = AtomicUsize::new(0);
+        let outcome = run(async {
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                gather(
+                    vec![silent(dropped.clone()), answers_after(5, Absent, &[])],
+                    true,
+                    10,
+                    &beats,
+                ),
+            )
+            .await
+        });
+        assert!(outcome.is_err(), "no verdict while a member is silent");
+        assert!(beats.load(Ordering::SeqCst) >= 5, "{beats:?}");
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn the_members_are_asked_at_once_within_the_bound() {
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let queries: Vec<Query> = (0..RECOVERY_MEMBER_CONCURRENCY + 4)
+            .map(|_| {
+                let in_flight = in_flight.clone();
+                let most = most.clone();
+                Box::pin(async move {
+                    let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                    MemberAnswer::bare(Absent)
+                }) as Query
+            })
+            .collect();
+        let beats = AtomicUsize::new(0);
+        let (verdict, answers) = run(gather(queries, true, 5_000, &beats));
+        assert_eq!(verdict, Some(log_tier::RecoveryVerdict::DeclareLoss));
+        assert!(answers.iter().all(Option::is_some));
+        assert_eq!(most.load(Ordering::SeqCst), RECOVERY_MEMBER_CONCURRENCY);
     }
 }
 

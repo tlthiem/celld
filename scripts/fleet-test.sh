@@ -31,6 +31,13 @@
 #                                   fleet stays down past three lease
 #                                   lifetimes, the nodes start 3 s apart:
 #                                   no value may be acknowledged twice
+#   scripts/fleet-test.sh siteloss  four nodes in two regions: the bucket
+#                                   stalls under load and one region stops
+#                                   answering (SIGSTOP); each lost log has a
+#                                   silent follower and a complete one, and
+#                                   recovery must seal without waiting for
+#                                   the silent one. Prints how long the lost
+#                                   region's counters took to answer again
 #
 # Environment:
 #   CELLD             this build (default: target/lab/celld)
@@ -47,6 +54,7 @@
 #   FLEET_TEST_ROUNDS coldstart only: full stops and starts (default 5)
 #   FLEET_TEST_OUTAGE_MS outage only: milliseconds from the kill to the
 #                     first start (default 32000)
+#   FLEET_TEST_TTL_MS siteloss only: the lease lifetime (default 12000)
 #   CELLD_PREVIOUS    ops only, optional: a binary of the previous release.
 #                     One node of it joins during a canary and must serve
 #                     the stable version

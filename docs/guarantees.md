@@ -232,8 +232,9 @@ A cold activation checks the prior owner's log records before it reads the
 bucket. An absent record proves that the session never acknowledged past the
 bucket; a sealed record proves that recovery completed. An open or recovering
 record forces recovery before the restore: compare-and-swap the record to fence
-it, seal the reachable followers, upload their retained segments and bundles
-into the per-cell prefixes, and mark the record sealed.
+it, seal the followers, upload the retained segments of the followers that
+answered and the bundles into the per-cell prefixes, and mark the record
+sealed.
 
 A cell can stop while its node session stays open; its next activation gathers
 any acknowledged tail outside its per-cell prefix. Once the log epoch is
@@ -250,6 +251,25 @@ lease expired: its disk can hold the only copy of an acknowledged write and
 come back later, as after a power loss of the whole fleet. Up to 0.6.3-fc.7
 recovery took a follower that had not answered for three lease lifetimes
 (at least 20 seconds) after its lease expired for gone.
+
+Recovery asks every follower at once. The first follower that seals and
+returns its complete retained range decides the pass: every acknowledged
+write is on it (write-all), and its seal mark stops the dead node from
+acknowledging another. Recovery folds the tails of that follower and of
+the followers that answered before it, cancels the requests to the others,
+ignores what they answer later, and seals the record, so a follower on a
+lost site does not delay the seal. Up to 0.6.3-fc.8 recovery asked the followers one
+after the other and waited for each, up to the peer request timeout of
+10 s for a follower that accepts no connection. Without a complete
+follower, recovery waits for every answer, and the rules above decide. A
+follower that does not answer then holds each attempt for that timeout.
+A shorter connect timeout for these requests would be safe, since a
+follower that times out stays undecided and never counts as absent, but
+recovery keeps the 10 s: a silent follower no longer delays a seal that a
+complete follower decides, an attempt without one waits whichever timeout
+ends it, and a shorter one would count a slow follower as silent, the
+complete one included, for example behind a lossy link whose connection
+needs a retransmitted SYN. That turns a seal into another attempt.
 
 To give up on a follower that will not come back, start a node under its
 `CELLD_NODE` with an empty data directory, or write a released record for

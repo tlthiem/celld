@@ -4,7 +4,9 @@
 //! log, and when it may declare a bounded loss. The library target sets
 //! `test = false`, so these run as an integration test (see docs/fork.md).
 
-use celld_logic::log_tier::{recovery_verdict, MemberEvidence, RecoveryVerdict};
+use celld_logic::log_tier::{
+    recovery_verdict, recovery_verdict_early, MemberEvidence, RecoveryVerdict,
+};
 use MemberEvidence::{Absent, Unknown, Witness};
 
 #[test]
@@ -56,4 +58,84 @@ fn a_loss_needs_an_answer_from_every_member() {
         recovery_verdict(true, &[Absent, Absent]),
         RecoveryVerdict::DeclareLoss
     );
+}
+
+// A real three-site fleet lost a site: each dead log had a silent member on
+// the lost site and a complete witness on a surviving one, and recovery
+// waited the whole peer request timeout for the silent member before it
+// sealed.
+#[test]
+fn a_witness_decides_before_the_silent_members_answer() {
+    assert_eq!(
+        recovery_verdict_early(true, &[Witness], 1),
+        Some(RecoveryVerdict::Seal)
+    );
+    assert_eq!(
+        recovery_verdict_early(true, &[Absent, Witness], 3),
+        Some(RecoveryVerdict::Seal)
+    );
+    assert_eq!(
+        recovery_verdict_early(false, &[Witness], 2),
+        Some(RecoveryVerdict::Seal)
+    );
+}
+
+#[test]
+fn without_a_witness_every_member_must_answer() {
+    assert_eq!(recovery_verdict_early(true, &[], 2), None);
+    assert_eq!(recovery_verdict_early(true, &[Absent], 1), None);
+    assert_eq!(recovery_verdict_early(true, &[Unknown], 1), None);
+    // A log without fleet acknowledgements seals in the end, but its
+    // members still answer first: their tails carry unacknowledged frames
+    // that recovery delivers.
+    assert_eq!(recovery_verdict_early(false, &[Absent], 1), None);
+    assert_eq!(
+        recovery_verdict_early(true, &[Absent, Absent], 0),
+        Some(RecoveryVerdict::DeclareLoss)
+    );
+    assert_eq!(
+        recovery_verdict_early(true, &[Absent, Unknown], 0),
+        Some(RecoveryVerdict::Wait)
+    );
+}
+
+/// Every ensemble of up to four members, every order of answers, and every
+/// point at which the pass may stop: an early verdict is the verdict of
+/// every completion of the outstanding answers.
+#[test]
+fn an_early_verdict_never_differs_from_the_full_one() {
+    const FATES: [MemberEvidence; 3] = [Witness, Absent, Unknown];
+    fn every(len: usize) -> Vec<Vec<MemberEvidence>> {
+        (0..len).fold(vec![Vec::new()], |sets, _| {
+            sets.iter()
+                .flat_map(|set| {
+                    FATES.iter().map(move |fate| {
+                        let mut next = set.clone();
+                        next.push(*fate);
+                        next
+                    })
+                })
+                .collect()
+        })
+    }
+    for acks in [true, false] {
+        for members in 0..=4 {
+            for answered in 0..=members {
+                for prefix in every(answered) {
+                    let Some(early) = recovery_verdict_early(acks, &prefix, members - answered)
+                    else {
+                        continue;
+                    };
+                    for rest in every(members - answered) {
+                        let full: Vec<_> = prefix.iter().chain(&rest).copied().collect();
+                        assert_eq!(
+                            early,
+                            recovery_verdict(acks, &full),
+                            "acks={acks} answered={prefix:?} rest={rest:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
