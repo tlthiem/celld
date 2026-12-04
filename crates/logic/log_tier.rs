@@ -328,22 +328,27 @@ pub fn recovery_verdict(may_have_fleet_acks: bool, members: &[MemberEvidence]) -
 }
 
 /// The verdict a recovery pass may act on while `outstanding` members have
-/// not answered yet, or `None` while it must wait for them. Only a complete
-/// witness decides early: write-all puts every acknowledged frame on it, and
-/// its seal mark stops the dead leader from acknowledging past its end, so
-/// the verdict is Seal whatever the outstanding members would answer.
-/// Without one, every answer counts, so the pass waits for all of them and
-/// `recovery_verdict` decides. Whenever this returns a verdict,
+/// not answered yet, or `None` while it must wait for them. Two facts decide
+/// early. A complete witness: write-all puts every acknowledged frame on
+/// it, and its seal mark stops the dead leader from acknowledging past its
+/// end, so the verdict is Seal whatever the outstanding members would
+/// answer. An epoch without fleet acknowledgements: every write the leader
+/// acknowledged in it rests on a bucket proof, and it can no longer credit
+/// a fleet acknowledgement, because the marker goes through the lease
+/// record that recovery has already moved; the verdict is Seal before any
+/// member answers. Otherwise every answer counts, so the pass waits for all
+/// of them and `recovery_verdict` decides. Whenever this returns a verdict,
 /// `recovery_verdict` returns the same one for every set of answers the
 /// outstanding members can still give. A silent member used to hold the
 /// pass for the whole peer request timeout (10 s) after a witness had
-/// already answered.
+/// already answered (to 0.6.3-fc.8), and for a log without fleet
+/// acknowledgements at all (to 0.6.3-fc.9).
 pub fn recovery_verdict_early(
     may_have_fleet_acks: bool,
     answered: &[MemberEvidence],
     outstanding: usize,
 ) -> Option<RecoveryVerdict> {
-    if answered.contains(&MemberEvidence::Witness) {
+    if !may_have_fleet_acks || answered.contains(&MemberEvidence::Witness) {
         Some(RecoveryVerdict::Seal)
     } else if outstanding == 0 {
         Some(recovery_verdict(may_have_fleet_acks, answered))

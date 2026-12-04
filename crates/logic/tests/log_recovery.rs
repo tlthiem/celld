@@ -85,10 +85,6 @@ fn without_a_witness_every_member_must_answer() {
     assert_eq!(recovery_verdict_early(true, &[], 2), None);
     assert_eq!(recovery_verdict_early(true, &[Absent], 1), None);
     assert_eq!(recovery_verdict_early(true, &[Unknown], 1), None);
-    // A log without fleet acknowledgements seals in the end, but its
-    // members still answer first: their tails carry unacknowledged frames
-    // that recovery delivers.
-    assert_eq!(recovery_verdict_early(false, &[Absent], 1), None);
     assert_eq!(
         recovery_verdict_early(true, &[Absent, Absent], 0),
         Some(RecoveryVerdict::DeclareLoss)
@@ -97,6 +93,29 @@ fn without_a_witness_every_member_must_answer() {
         recovery_verdict_early(true, &[Absent, Unknown], 0),
         Some(RecoveryVerdict::Wait)
     );
+}
+
+// The same fleet: each node that owned no written cell ran an epoch without
+// fleet acknowledgements, and recovery of its log waited 10 s for the silent
+// member on the lost site although every verdict for that log is Seal. The
+// other member answered at once without the fragment, as an idle epoch
+// ships none.
+#[test]
+fn a_log_without_fleet_acks_seals_before_any_member_answers() {
+    assert_eq!(
+        recovery_verdict_early(false, &[], 2),
+        Some(RecoveryVerdict::Seal)
+    );
+    assert_eq!(
+        recovery_verdict_early(false, &[Absent], 1),
+        Some(RecoveryVerdict::Seal)
+    );
+    assert_eq!(
+        recovery_verdict_early(false, &[Unknown], 1),
+        Some(RecoveryVerdict::Seal)
+    );
+    // Possible fleet acknowledgements keep the fc.8 rule.
+    assert_eq!(recovery_verdict_early(true, &[Absent], 1), None);
 }
 
 /// Every ensemble of up to four members, every order of answers, and every
