@@ -97,8 +97,8 @@ path in `VERSITYGW`). It is not part of CI, because CI has no S3 server. Run
 `mesh` and `upgrade` before a release that touches the peer protocol, the
 leases, or the log tier, and `ops` before one that touches deployments, the
 reserved cells (cron, queues, workflows), or the operator routes. Run
-`coldstart` and `outage` before one that touches ownership, the bucket
-client, startup, or node-log recovery:
+`coldstart`, `outage` and `siteloss` before one that touches ownership, the
+bucket client, startup, or node-log recovery:
 
 ```sh
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh mesh
@@ -108,6 +108,7 @@ VERSITYGW=path/to/versitygw CELLD_PREVIOUS=path/to/previous/celld \
   scripts/fleet-test.sh ops
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh coldstart
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh outage
+VERSITYGW=path/to/versitygw scripts/fleet-test.sh siteloss
 ```
 
 `mesh` starts four nodes in two regions with TLS peer listeners and an
@@ -130,7 +131,14 @@ for the fleet together; a value answered twice fails it. `outage` stalls
 the bucket under load on three nodes, so acknowledged writes exist only on
 their disks, kills every node, keeps the fleet down for 32 seconds and
 starts the nodes 3 seconds apart; a value answered twice or a declared
-bounded loss fails it. The header of the script lists the settings. The test freezes and
+bounded loss fails it. `siteloss` starts four nodes in two regions with a 12 s
+lease, stalls the bucket under load and pauses both nodes of one region
+(SIGSTOP), so each lost log has a silent follower and a complete one in the
+other region. It prints how long the lost region's counters take to answer a
+fresh request and how long each recovery spent on the followers; a recovery
+that waits 5 s or more for them, a value answered twice or a declared loss
+fails it. Then the paused nodes resume. The header of the script lists the
+settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
 between datacenters.
 
@@ -244,6 +252,60 @@ One section for each fork release, newest first. Each section has one
 subsection for each area of work.
 
 ### Unreleased
+
+Based on 0.6.3-fc.8. No lease timing, takeover rule, bucket format or peer
+protocol change, so a fleet rolls from fc.8 node by node, and back.
+
+#### Recovery waited 10 s for a follower on a lost site
+
+**What was seen.** A three-site fleet with a 12 s lease lost a site of two
+nodes. The survivors recovered each lost node's log with `members_ms=10122`
+and `members_ms=10099`: about 10 s of each pass went to the followers.
+Requests for the lost nodes' cells waited
+(`route_wait_slow reason=recovering_owner_log`) through all of it; the
+longest took about 23 s.
+
+**What happened.** Each lost log had one follower on the lost site, whose
+connection hung, and one on a surviving site, which returned its complete
+retained range. Recovery (`NodeLogManager::recover_serial`,
+`crates/celld/node_log.rs`) sealed and read the followers one after the
+other, so the silent one held the pass for the whole peer request timeout
+(10 s), although the complete follower alone decides the seal
+(`log_tier::recovery_verdict`: write-all puts every acknowledged write on
+it).
+
+**The patch.** Recovery seals and reads every follower at once (at most
+eight) and goes on as soon as `log_tier::recovery_verdict_early`
+(`crates/logic/log_tier.rs`) decides: a complete follower seals whatever
+the others would answer, and without one every follower must answer, so
+the rules of fc.8 are unchanged. The checks that make a follower complete
+are the same: its fragment epoch, its retained range, and a tail that
+covers the sealed range. The tails of the complete follower and of the
+followers that answered before it fold in ensemble order; the other
+requests are cancelled, and a late answer never reaches the pass. The
+claim heartbeat keeps beating while a pass without a complete follower
+waits. The recovery log line adds `members_outstanding`. The per-request
+timeout stays 10 s; `docs/guarantees.md` says why a shorter connect
+timeout is safe but not taken.
+
+**Verify.** `cargo test -p celld-logic --test log_recovery` checks that an
+early verdict equals the full verdict for every ensemble of up to four
+members and every order of answers; `cargo test -p celld --lib
+member_gather` checks the gather. `scripts/fleet-test.sh siteloss` (new)
+pauses one region of four nodes with a 12 s lease. On 0.6.3-fc.8 both
+recoveries spent 10.03 s on the followers and sealed 18.6 s after the cut;
+the lost region's counters answered a fresh request after 18.7 s. With the
+patch they spent 21 and 24 ms, sealed after 8.6 s, and the counters
+answered after 9.2 s, the lease expiry plus the restore. No value was
+acknowledged twice in either run. `mesh` (86 checks), `coldstart` and
+`outage` pass; in `outage` the first node's recovery still refuses while
+both followers are down and seals once one of them answers. A first
+`coldstart` run stopped in round 3 when one node exited at start because
+versitygw 1.8.0 rejected the storage-contract probe's conditional create,
+before any recovery ran; that flake predates this change, and the rerun
+passed.
+
+### 0.6.3-fc.8
 
 Based on 0.6.3-fc.7. No lease timing, takeover rule, bucket format or peer
 protocol change.
