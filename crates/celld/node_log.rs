@@ -5350,6 +5350,15 @@ impl NodeLogManager {
             // asked one after the other, and a member on a lost site that
             // accepts no connection held every pass for the whole peer
             // request timeout (members_ms=10122 on a three-site fleet).
+            //
+            // An epoch without fleet acknowledgements decides before any
+            // member is asked: every write it acknowledged rests on a bucket
+            // proof, and the marker that must precede a fleet credit rides
+            // the lease record this recovery has moved, so the dead session
+            // cannot set it any more. Up to 0.6.3-fc.9 the pass still waited
+            // for every member, and on the same fleet each node that owned
+            // no written cell held its cells' takeover for 10 s on a member
+            // of the lost site.
             let queries = record
                 .ensemble
                 .iter()
@@ -5365,7 +5374,8 @@ impl NodeLogManager {
             let answers = members.into_answers();
             let members_outstanding = answers.iter().filter(|answer| answer.is_none()).count();
             // A member still outstanding counts as Unknown: the early
-            // verdict stopped only because a witness makes that irrelevant.
+            // verdict stopped only because a witness, or an epoch without
+            // fleet acknowledgements, makes that irrelevant.
             // Entries fold in ensemble order, as when every member answered
             // in turn; a member outstanding at the decision contributes
             // nothing, and its late answer never reaches this pass.
@@ -5602,6 +5612,7 @@ impl NodeLogManager {
                     dead,
                     entries = count,
                     pass = _attempt,
+                    fleet_acks = may_have_fleet_acks,
                     members_ms,
                     members_outstanding,
                     bundles_read,
@@ -7460,6 +7471,38 @@ mod member_gather_tests {
         assert!(outcome.is_err(), "no verdict while a member is silent");
         assert!(beats.load(Ordering::SeqCst) >= 5, "{beats:?}");
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    // A three-site fleet lost a site. The nodes that owned no written cell
+    // had logs without fleet acknowledgements; each recovery of one waited
+    // 10 s for its member on the lost site, while its cells' requests
+    // waited behind it.
+    #[test]
+    fn a_log_without_fleet_acks_asks_no_member() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counted = |query: Query| -> Query {
+            let asked = asked.clone();
+            Box::pin(async move {
+                asked.fetch_add(1, Ordering::SeqCst);
+                query.await
+            })
+        };
+        let beats = AtomicUsize::new(0);
+        let started = std::time::Instant::now();
+        let (verdict, answers) = run(gather(
+            vec![
+                counted(silent(Arc::new(AtomicBool::new(false)))),
+                counted(answers_after(5, Absent, &[])),
+            ],
+            false,
+            5_000,
+            &beats,
+        ));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert_eq!(verdict, Some(log_tier::RecoveryVerdict::Seal));
+        assert_eq!(fates(&answers), vec![None, None]);
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "no member was asked");
+        assert_eq!(beats.load(Ordering::SeqCst), 0);
     }
 
     #[test]

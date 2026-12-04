@@ -359,11 +359,20 @@ export function editor(node, cell, prefix, everyMs = 5) {
  * A TCP relay on `listenPort` to `targetPort`. `blackhole()` makes every
  * connection that is open now silent in both directions without closing
  * it, as a NAT or an ingress that forgot the flow. New connections work.
+ * `cut()` also holds every new connection silent until `restore()`, as a
+ * site whose link drops every packet: a caller waits for its own timeout.
  */
 export function relay(listenPort, targetPort) {
   let generation = 0;
+  let cut = false;
   const sockets = new Set();
   const server = net.createServer((client) => {
+    if (cut) {
+      sockets.add(client);
+      client.on("error", () => {});
+      client.on("close", () => sockets.delete(client));
+      return;
+    }
     const born = generation;
     const upstream = net.connect(targetPort, "127.0.0.1");
     for (const socket of [client, upstream]) {
@@ -387,6 +396,13 @@ export function relay(listenPort, targetPort) {
     server.listen(listenPort, "127.0.0.1", () =>
       resolve({
         blackhole: () => generation++,
+        cut: () => {
+          cut = true;
+          generation++;
+        },
+        restore: () => {
+          cut = false;
+        },
         close: () => {
           server.close();
           for (const socket of sockets) socket.destroy();

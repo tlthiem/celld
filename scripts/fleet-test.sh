@@ -33,11 +33,14 @@
 #                                   no value may be acknowledged twice
 #   scripts/fleet-test.sh siteloss  four nodes in two regions: the bucket
 #                                   stalls under load and one region stops
-#                                   answering (SIGSTOP); each lost log has a
-#                                   silent follower and a complete one, and
-#                                   recovery must seal without waiting for
-#                                   the silent one. Prints how long the lost
-#                                   region's counters took to answer again
+#                                   answering (SIGSTOP, and relays that hold
+#                                   its connections silent); each lost log
+#                                   has a silent follower, the writing node's
+#                                   also a complete one, the other node's no
+#                                   fleet acknowledgement, and recovery must
+#                                   seal without waiting for the silent one.
+#                                   Prints how long the lost region's cells
+#                                   took to answer again
 #
 # Environment:
 #   CELLD             this build (default: target/lab/celld)

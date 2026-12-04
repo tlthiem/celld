@@ -271,6 +271,17 @@ ends it, and a shorter one would count a slow follower as silent, the
 complete one included, for example behind a lossy link whose connection
 needs a retransmitted SYN. That turns a seal into another attempt.
 
+A log whose current epoch never credited a fleet acknowledgement seals
+without asking its followers. Each write that the dead node acknowledged
+in that epoch rests on a bucket proof, and recovery folds the bucket.
+The node records that an epoch can have fleet acknowledgements in its
+lease record before the first one, and recovery has already moved that
+record, so the dead node can no longer set it. This is the log of a node
+that wrote nothing since its last epoch change, for example one whose
+cells are only read. Up to 0.6.3-fc.9 recovery asked those followers
+anyway and waited for every answer, the peer request timeout for a
+follower on a lost site, and then sealed as it does now.
+
 To give up on a follower that will not come back, start a node under its
 `CELLD_NODE` with an empty data directory, or write a released record for
 each affected cell as [the ownership record](#the-ownership-record)

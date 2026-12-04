@@ -133,11 +133,13 @@ their disks, kills every node, keeps the fleet down for 32 seconds and
 starts the nodes 3 seconds apart; a value answered twice or a declared
 bounded loss fails it. `siteloss` starts four nodes in two regions with a 12 s
 lease, stalls the bucket under load and pauses both nodes of one region
-(SIGSTOP), so each lost log has a silent follower and a complete one in the
-other region. It prints how long the lost region's counters take to answer a
-fresh request and how long each recovery spent on the followers; a recovery
-that waits 5 s or more for them, a value answered twice or a declared loss
-fails it. Then the paused nodes resume. The header of the script lists the
+(SIGSTOP) behind relays that hold every connection to them silent, so each
+lost log has a silent follower and, for the node that writes, a complete one
+in the other region. The other lost node owns cells that clients only read,
+from a session without fleet acknowledgements. It prints how long the lost
+region's cells take to answer a fresh request and how long each recovery
+spent on the followers; a recovery that waits 5 s or more for them, a value
+answered twice or a declared loss fails it. Then the paused nodes resume. The header of the script lists the
 settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
 between datacenters.
@@ -252,6 +254,87 @@ One section for each fork release, newest first. Each section has one
 subsection for each area of work.
 
 ### Unreleased
+
+Based on 0.6.3-fc.9. No lease timing, takeover rule, bucket format or peer
+protocol change, so a fleet rolls from fc.9 node by node, and back.
+
+#### Recovery of a log without fleet acknowledgements waited for a lost site
+
+**What was seen.** A three-site fleet on fc.9 (six nodes, two per site,
+20 s lease, Ceph RGW) lost its London site for 120 s. The bucket stalled
+with it, so the four other nodes fenced and restarted too. Two survivors
+recovered their own logs within 0.6 s, each sealed by a complete follower
+(`members_outstanding=1`). Four recoveries spent 10 s on their followers
+(`members_ms=10047` to `10124`, `members_outstanding=0`): node-a and
+node-b, the lost nodes, recovered by the ams nodes, and fra-a and fra-b,
+which recovered their own predecessors and whose two followers were both
+in London. Requests for a cell whose owner was among them waited
+(`route_wait_slow reason=recovering_owner_log`) until the seal. The same
+happened at two earlier fleet restarts and at an ams-fra link cut: 11
+recoveries in 90 minutes took about 10 s, and each one had `entries=0`
+and `bundles_read=0`. Every recovery of a log that had written something
+spent under 0.5 s on its followers.
+
+**What happened.** None of the slow logs had credited a fleet
+acknowledgement in its current epoch: their owners wrote nothing since
+they opened it, which on this fleet is any node that holds no written
+cell. A follower adopts a fragment only with the first append that
+carries data, so the follower that answered held no fragment of that
+epoch (`MemberEvidence::Absent`), and the one in London did not answer.
+For such a log `log_tier::recovery_verdict` is Seal whatever the
+followers answer, but `log_tier::recovery_verdict_early`
+(`crates/logic/log_tier.rs`) decided early only on a complete follower,
+so `NodeLogManager::recover_serial` (`crates/celld/node_log.rs`) waited
+out the 10 s peer request timeout of the silent follower and then sealed
+with nothing from either. fc.9 kept that wait on purpose, to fold the
+followers' unacknowledged frames; no guarantee covers those.
+
+**The patch.** `recovery_verdict_early` returns Seal at once for an epoch
+without fleet acknowledgements, so recovery asks no follower and goes on
+to the bucket. This is the outcome fc.9 reached after the wait. It is
+safe because every write acknowledged in such an epoch has a bucket
+proof, and because a fleet acknowledgement needs the epoch's marker in
+the lease record first (`LiveLogTransitions::activate`): recovery moved
+that record with its claim, so the dead node's write of the marker
+fails. The marker is read after the claim, so it is final. A log that
+may have fleet acknowledgements keeps the fc.8 and fc.9 rules: a
+complete follower seals early, and otherwise every follower must answer.
+The recovery line adds `fleet_acks`.
+
+**Verify.** `cargo test -p celld-logic --test log_recovery` (the early
+verdict still equals the full verdict for every ensemble and order of
+answers) and `cargo test -p celld --lib member_gather` (no follower is
+asked). `scripts/fleet-test.sh siteloss` adds lon-a2, which owns four
+cells that clients only read, from a session that restarted with
+`POST /shutdown?handoff=preserve` after it wrote them, and the other site
+now reaches the lon nodes through relays that hold every connection
+silent from the cut on: a recovery request to a paused process alone
+failed at once in this test, so the silent follower cost nothing and the
+test missed the wait. On 0.6.3-fc.9 the recovery of lon-a2's log spent
+10.01 s on its followers and its cells answered 22.3 s after the cut;
+with the patch it spent 0 ms, it reported `fleet_acks=false`, and the
+cells answered after 12.3 s, the 12 s lease expiry. lon-a1's recovery
+(`fleet_acks=true`) sealed on its complete follower in 46 and 37 ms. No value was acknowledged twice, and every read of a lon-a2 cell
+returned its acknowledged value. `mesh` (86 checks), `coldstart` and `outage` pass;
+in `outage` the first node's recovery (`fleet_acks=true`) still refuses
+while both followers are down and seals once one answers.
+
+#### Not changed
+
+- An ensemble with both followers in one other region, which fra-a and
+  fra-b had for three minutes after the restart because the ams nodes
+  were not up yet when they opened their logs, keeps them while it is
+  healthy: `maintain` re-selects only a degraded or narrow ensemble, or
+  one without a follower outside the region. The spread rule holds: each
+  acknowledged write has a copy outside the owner's region. But the loss
+  of that one region leaves no follower that can answer, so if the owner
+  restarts meanwhile with fleet acknowledgements in its epoch, its
+  recovery waits until that region returns (the fc.8 rule). A re-spread
+  to followers in two different regions would remove that wait at the
+  cost of an epoch change; it is not done here.
+- A member of a lost region stays `Unknown` however clear the loss looks.
+
+### 0.6.3-fc.9
 
 Based on 0.6.3-fc.8. No lease timing, takeover rule, bucket format or peer
 protocol change, so a fleet rolls from fc.8 node by node, and back.
