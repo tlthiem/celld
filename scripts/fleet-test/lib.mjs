@@ -61,7 +61,28 @@ export async function until(what, seconds, probe, interval = 250) {
 // ── The S3 server ──────────────────────────────────────────────────────────
 
 let gatewayProcess;
+// `FLEET_TEST_S3_IMAGE` runs the S3 server from a versitygw container image
+// instead of a binary (a machine without Go). The container is named
+// `fcq-s3-<port base>`, freezes with `docker pause` and goes with the run.
+const gatewayImage = process.env.FLEET_TEST_S3_IMAGE;
+const gatewayContainer = `fcq-s3-${base}`;
+const docker = (...args) => spawnSync("docker", args, { encoding: "utf8" });
 export function startS3(buckets) {
+  if (gatewayImage) {
+    docker("rm", "-f", gatewayContainer);
+    const mkdirs = buckets.map((bucket) => `/s3/data/${bucket}`).join(" ");
+    const started = docker(
+      "run", "-d", "--name", gatewayContainer, "-p", `127.0.0.1:${base}:7070`,
+      "-e", `ROOT_ACCESS_KEY=${accessKey}`, "-e", `ROOT_SECRET_KEY=${secretKey}`,
+      "--entrypoint", "sh", gatewayImage, "-c",
+      `mkdir -p /s3/meta ${mkdirs} && exec versitygw --port :7070 --quiet posix --sidecar /s3/meta /s3/data`,
+    );
+    if (started.status !== 0) {
+      console.error(`cannot start the S3 container from ${gatewayImage}: ${started.stderr}`);
+      process.exit(2);
+    }
+    return until("the S3 server", 30, async () => (await fetch(endpoint)).status > 0);
+  }
   const data = path.join(work, "s3", "data");
   for (const bucket of buckets) fs.mkdirSync(path.join(data, bucket), { recursive: true });
   fs.mkdirSync(path.join(work, "s3", "meta"), { recursive: true });
@@ -79,7 +100,8 @@ export function startS3(buckets) {
 }
 /** Freeze or thaw the S3 server: a bucket that does not answer. */
 export function freezeS3(frozen) {
-  process.kill(gatewayProcess.pid, frozen ? "SIGSTOP" : "SIGCONT");
+  if (gatewayImage) docker(frozen ? "pause" : "unpause", gatewayContainer);
+  else process.kill(gatewayProcess.pid, frozen ? "SIGSTOP" : "SIGCONT");
 }
 
 const hmac = (key, data) => crypto.createHmac("sha256", key).update(data).digest();
@@ -219,6 +241,11 @@ export function stopAll() {
         process.kill(node.process.pid, "SIGKILL");
       }
     } catch {}
+  }
+  if (gatewayImage) {
+    docker("logs", gatewayContainer).stdout && fs.writeFileSync(path.join(work, "logs", "s3.log"), docker("logs", gatewayContainer).stdout);
+    docker("rm", "-f", gatewayContainer);
+    return;
   }
   try {
     process.kill(gatewayProcess.pid, "SIGCONT");
