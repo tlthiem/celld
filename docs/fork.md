@@ -97,7 +97,7 @@ path in `VERSITYGW`). It is not part of CI, because CI has no S3 server. Run
 `mesh` and `upgrade` before a release that touches the peer protocol, the
 leases, or the log tier, and `ops` before one that touches deployments, the
 reserved cells (cron, queues, workflows), or the operator routes. Run
-`coldstart`, `outage` and `siteloss` before one that touches ownership, the
+`coldstart`, `outage`, `siteloss` and `fencedown` before one that touches ownership, the
 bucket client, startup, or node-log recovery:
 
 ```sh
@@ -109,6 +109,7 @@ VERSITYGW=path/to/versitygw CELLD_PREVIOUS=path/to/previous/celld \
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh coldstart
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh outage
 VERSITYGW=path/to/versitygw scripts/fleet-test.sh siteloss
+VERSITYGW=path/to/versitygw scripts/fleet-test.sh fencedown
 ```
 
 `mesh` starts four nodes in two regions with TLS peer listeners and an
@@ -139,7 +140,17 @@ in the other region. The other lost node owns cells that clients only read,
 from a session without fleet acknowledgements. It prints how long the lost
 region's cells take to answer a fresh request and how long each recovery
 spent on the followers; a recovery that waits 5 s or more for them, a value
-answered twice or a declared loss fails it. Then the paused nodes resume. The header of the script lists the
+answered twice or a declared loss fails it. Then the paused nodes resume.
+`fencedown` starts four nodes, stops one (SIGSTOP), and stalls the bucket
+under load until the other three fence; they exit and are not started
+again, as containers without a restart policy. At least one of them ships
+to the two others only, so its last acknowledged writes rest on disks that
+stay down. 40 s later the stopped node starts alone and takes every
+request for 30 s, then the three start again; a value answered twice, a
+counter below its highest acknowledged value or a declared loss fails it.
+Without a versitygw binary, `FLEET_TEST_S3_IMAGE=versity/versitygw:v1.8.0`
+runs the S3 server in a container (`fcq-s3-<port base>`, frozen with
+`docker pause`). The header of the script lists the
 settings. The test freezes and
 kills processes on one machine, so it shows nothing about a real network
 between datacenters.
@@ -253,7 +264,7 @@ is not affected.
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
 
-### Unreleased
+### 0.6.3-fc.10
 
 Based on 0.6.3-fc.9. No lease timing, takeover rule, bucket format or peer
 protocol change, so a fleet rolls from fc.9 node by node, and back.

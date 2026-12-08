@@ -41,10 +41,18 @@
 #                                   seal without waiting for the silent one.
 #                                   Prints how long the lost region's cells
 #                                   took to answer again
+#   scripts/fleet-test.sh fencedown four nodes: one stops, the bucket stalls
+#                                   under load, the other three fence and
+#                                   stay down (no restart); the stopped node
+#                                   starts alone, then the three return: no
+#                                   value may be acknowledged twice and no
+#                                   loss may be declared
 #
 # Environment:
 #   CELLD             this build (default: target/lab/celld)
 #   VERSITYGW         the versitygw binary, the S3 server (default: on PATH)
+#   FLEET_TEST_S3_IMAGE  a versitygw container image to run the S3 server
+#                     from instead (Docker; container fcq-s3-<port base>)
 #   CELLD_ESBUILD     esbuild, if it is not on PATH
 #   CELLD_UPSTREAM    upgrade only: a v0.6.3 binary
 #   CELLD_FC1         upgrade only: a 0.6.3-fc.1 binary
@@ -58,6 +66,8 @@
 #   FLEET_TEST_OUTAGE_MS outage only: milliseconds from the kill to the
 #                     first start (default 32000)
 #   FLEET_TEST_TTL_MS siteloss only: the lease lifetime (default 12000)
+#   FLEET_TEST_DOWN_MS fencedown only: milliseconds from the fence to the
+#                     stopped node's start (default 40000)
 #   CELLD_PREVIOUS    ops only, optional: a binary of the previous release.
 #                     One node of it joins during a canary and must serve
 #                     the stable version

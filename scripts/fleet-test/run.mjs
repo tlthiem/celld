@@ -21,7 +21,8 @@ try {
   else if (mode === "coldstart") await (await import("./coldstart.mjs")).run();
   else if (mode === "outage") await (await import("./outage.mjs")).run();
   else if (mode === "siteloss") await (await import("./siteloss.mjs")).run();
-  else throw new Error(`unknown mode ${mode}: use mesh, upgrade, ops, coldstart, outage or siteloss`);
+  else if (mode === "fencedown") await (await import("./fencedown.mjs")).run();
+  else throw new Error(`unknown mode ${mode}: use mesh, upgrade, ops, coldstart, outage, siteloss or fencedown`);
   ok = true;
 } catch (error) {
   console.error(`\n${error.stack ?? error}`);
