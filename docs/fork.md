@@ -264,6 +264,48 @@ is not affected.
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
 
+### Unreleased
+
+Based on 0.6.3-fc.10. No lease timing, takeover rule, bucket format or peer
+protocol change.
+
+#### A waiter of a cancelled request's promise got no answer
+
+**What happened.** A promise kept in a module variable (a lazy schema
+statement, a cached fetch, a Durable Object call) depends on the request that
+created it, since 0.6.3-fc.5 as before. When that request's client hung up
+before the promise settled, `cancel` dropped the request's native operations
+with their resolvers, so the promise never settled: each request that awaited
+it failed after `CELLD_HANDLER_IDLE_MS` (15 s) with a 500, and the isolate was
+replaced. Cloudflare's own answer to the same state is a request ended as
+hung; neither is what the application meant.
+
+**The patch.** A cancelled stateless request whose isolate has a live request
+that waits with nothing of its own outstanding (a driver in the idle poll,
+`IoContext::awaits_foreign`) hands its native operations to that request's
+mailbox instead of dropping them (`InFlight::hand_orphaned_ops` in
+`crates/celld/js.rs`, `hand_orphaned_ops` in `crates/celld/runtime.rs`). The
+waiter's driver polls them, the promise settles and every waiter goes on.
+Continuations of the cancelled handler that run then start operations under
+its name; it is gone, so `hand_op` drops them: the cancelled handler does no
+further I/O. Logged as `handler_ops_handed`, counted in `/state` `waits` as
+`handler_ops_handed`. `PendingOp` became a struct so the driver can read an
+operation's id while it waits.
+
+**Not changed.** A request that starts to wait after the creator was
+cancelled, with no other waiter at the time, still meets
+`CELLD_HANDLER_IDLE_MS` and an isolate replacement. A cell event and a
+shutdown cancel nothing differently.
+
+**Verify.** `scripts/smoke.sh` (`shared`): the creator holds a Durable Object
+call for 2.5 s, its client hangs up after 1 s while a waiter awaits the
+promise (`CELLD_HANDLER_IDLE_MS=2000`).
+
+| the waiter | 0.6.3-fc.9 (lab build of 4 December) | this branch |
+| --- | --- | --- |
+| answer | 500 after 2.0 s, `CELLD_HANDLER_IDLE_MS` | `waiter done timer 200` after 2.4 s |
+| the next request | answered by a new isolate | answered by the same isolate |
+
 ### 0.6.3-fc.10
 
 Based on 0.6.3-fc.9. No lease timing, takeover rule, bucket format or peer

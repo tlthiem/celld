@@ -221,6 +221,19 @@ grep -q 'event="handler_wait_slow"' "$work/shared.log" ||
   fail "no handler_wait_slow line while the request waited"
 expect "the next request, on a new isolate" "creator done" \
   "$(curl -s -m 10 "$base/creator?hold=50")"
+# The creator is cancelled while a waiter already awaits the promise. The
+# creator hands its operation to the waiter, so the promise settles and the
+# waiter answers (fork: handler_ops_handed), well inside the idle bound.
+curl -fsS -o /dev/null "$base/reset"
+curl -s -m 1 -o /dev/null "$base/creator?hold=2500" &
+creator=$!
+expect "waiter of a creator cancelled while it waits" "waiter done timer 200" \
+  "$(waiter "kind=timer&ms=100")"
+wait "$creator" || true
+grep -q 'event="handler_ops_handed"' "$work/shared.log" ||
+  fail "no handler_ops_handed line for the cancelled creator"
+expect "the request after that, same isolate" "creator done" \
+  "$(curl -s -m 10 "$base/creator?hold=50")"
 stop
 unset CELLD_MAX_STATELESS_ISOLATES CELLD_HANDLER_IDLE_MS
 echo "ok shared"

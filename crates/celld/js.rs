@@ -2528,6 +2528,23 @@ impl ActorRuntimeState {
         }
         context
     }
+
+    /// Fork: a live request of this isolate, other than `except`, that waits
+    /// for a promise only another request can settle and still takes handed
+    /// operations. The lowest id wins, so a hand-off is deterministic.
+    fn foreign_waiter(&self, except: Option<u64>) -> Option<Arc<IoContext>> {
+        let contexts = self.io_contexts.lock().unwrap();
+        let mut ids: Vec<u64> = contexts
+            .keys()
+            .copied()
+            .filter(|id| Some(*id) != except)
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter().find_map(|id| {
+            let context = contexts.get(&id)?.upgrade()?;
+            (context.awaits_foreign() && context.accepts_handed_ops()).then_some(context)
+        })
+    }
 }
 
 struct ExecutionTermination {
@@ -3319,6 +3336,9 @@ pub struct InFlight {
     /// The isolate this entry's ops belong to, so `abandon` can drop their
     /// resolvers without a scope to reach the isolate through.
     runtime_state: Arc<ActorRuntimeState>,
+    /// Fork: a client cancel kept this entry's ops for a waiting request of
+    /// the isolate; the driver hands them over before it drops the rest.
+    orphans_offered: bool,
 }
 
 impl InFlight {
@@ -3867,6 +3887,74 @@ impl InFlight {
         if !delivered {
             self.runtime_state.promises.lock().unwrap().remove(&id);
         }
+    }
+
+    /// Fork: give the native operations of this cancelled request to another
+    /// request of the isolate that waits for a promise only another request
+    /// can settle, instead of dropping them.
+    ///
+    /// The case is a lazy initialization in a module variable: this request
+    /// created the promise, its client hung up, and other requests await the
+    /// same promise. Dropping the operation left every one of them without an
+    /// answer until `CELLD_HANDLER_IDLE_MS`. The waiter's driver polls the
+    /// operations from here on, so the promise settles and each waiter goes
+    /// on. Continuations of this request that run when they settle start
+    /// operations under this request's name; it is gone, so those are dropped
+    /// as `hand_op` drops any op whose owner is gone: the cancelled handler
+    /// itself does no further I/O.
+    ///
+    /// Returns the operations nobody took; the caller drops them as before.
+    /// Whether a client cancel kept this entry's ops for a waiter; reading
+    /// it clears it.
+    pub(crate) fn take_orphans_offered(&mut self) -> bool {
+        std::mem::take(&mut self.orphans_offered)
+    }
+
+    /// Whether a cancelled stateless request has a waiter to give its ops
+    /// to. A cell event keeps the rules it had.
+    fn may_hand_orphaned_ops(&self) -> bool {
+        self.scope.is_none()
+            && !self.ops.is_empty()
+            && self
+                .runtime_state
+                .foreign_waiter(self.context.continuation_id())
+                .is_some()
+    }
+
+    pub(crate) fn hand_orphaned_ops(&mut self, ops: Vec<Op>) -> Vec<Op> {
+        if ops.is_empty() {
+            return ops;
+        }
+        let Some(waiter) = self
+            .runtime_state
+            .foreign_waiter(self.context.continuation_id())
+        else {
+            return ops;
+        };
+        let mut kept = Vec::new();
+        for (id, future) in ops {
+            if !self.ops.contains(&id) {
+                kept.push((id, future));
+                continue;
+            }
+            let lifetime = if self.unrefed_ops.contains(&id) {
+                asyncrt::OpLifetime::Unrefed
+            } else if self.io_context_ops.contains(&id) {
+                asyncrt::OpLifetime::IoContext
+            } else {
+                asyncrt::OpLifetime::Handler
+            };
+            // Taken out of this event's books first, so `abandon` leaves the
+            // resolver to the waiter. A mailbox that closed meanwhile refuses
+            // the op; the id goes back so `abandon` drops its resolver.
+            self.ops.remove(&id);
+            self.io_context_ops.remove(&id);
+            self.unrefed_ops.remove(&id);
+            if !waiter.hand_op(id, future, lifetime) {
+                self.ops.insert(id);
+            }
+        }
+        kept
     }
 
     /// Take the ops another turn enqueued for this event, and record them as
@@ -4649,6 +4737,7 @@ fn begin<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                orphans_offered: false,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -4748,6 +4837,7 @@ fn begin_entrypoint_rpc(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                orphans_offered: false,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -4992,6 +5082,7 @@ fn begin_queue(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                orphans_offered: false,
                 alarm: None,
                 started: Instant::now(),
                 trace: None,
@@ -5177,6 +5268,7 @@ fn start_cell_event<'s>(
                 ops: std::collections::HashSet::new(),
                 io_context_ops: std::collections::HashSet::new(),
                 unrefed_ops: std::collections::HashSet::new(),
+                orphans_offered: false,
                 alarm: None,
                 started: event_started,
                 trace: None,
@@ -5232,6 +5324,7 @@ fn start_cell_event<'s>(
                     ops: std::collections::HashSet::new(),
                     io_context_ops: std::collections::HashSet::new(),
                     unrefed_ops: std::collections::HashSet::new(),
+                    orphans_offered: false,
                     alarm: None,
                     started: event_started,
                     trace: None,
@@ -5668,8 +5761,17 @@ fn cancel(tc: &mut v8::PinScope, entry: &mut InFlight, shutdown: bool) {
     // cross-entry block can still use an operation started by this event.
     // Not at shutdown: nothing will run the block to its end, so its gate is
     // given up instead.
+    //
+    // Fork: nor while another request of the isolate awaits a promise only
+    // another request can settle. The driver hands it these ops first
+    // (`InFlight::hand_orphaned_ops`) and then drops the rest, resolvers
+    // included.
     if shutdown || !entry.keeps_native_ops_after_disconnect() {
-        entry.abandon();
+        if !shutdown && entry.may_hand_orphaned_ops() {
+            entry.orphans_offered = true;
+        } else {
+            entry.abandon();
+        }
     }
 }
 
@@ -11069,6 +11171,11 @@ pub struct IoContext {
     /// Wakes this event's driver when `handed` grows or a pending entrypoint
     /// starts. Both changes can make the driver's current wait obsolete.
     handed_wake: tokio::sync::Notify,
+    /// Fork: set while this Worker request waits with no operation of its own
+    /// outstanding, that is for a promise another request of its isolate
+    /// must settle. A cancelled request hands its operations to such a
+    /// waiter instead of dropping them (`InFlight::hand_orphaned_ops`).
+    awaits_foreign: std::sync::atomic::AtomicBool,
     /// IDs of nested `WorkerEntrypoint` calls that have not settled. The
     /// driver consumes these IDs only when the request has no native work, so
     /// it can reject the calls instead of timing out the enclosing event.
@@ -11255,6 +11362,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            awaits_foreign: std::sync::atomic::AtomicBool::new(false),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
@@ -11300,6 +11408,7 @@ impl IoContext {
             handed: Mutex::new(Some(Vec::new())),
             handed_len: AtomicUsize::new(0),
             handed_wake: tokio::sync::Notify::new(),
+            awaits_foreign: std::sync::atomic::AtomicBool::new(false),
             pending_events: Mutex::new(HashSet::new()),
             subrequest_limit: limits.and_then(|limits| limits.sub_requests),
             subrequests: AtomicUsize::new(0),
@@ -11354,6 +11463,16 @@ impl IoContext {
 
     fn accepts_handed_ops(&self) -> bool {
         self.handed.lock().unwrap().is_some()
+    }
+
+    /// Fork: record whether this request now waits with nothing of its own
+    /// outstanding. Only the request's driver writes it.
+    pub(crate) fn set_awaits_foreign(&self, waiting: bool) {
+        self.awaits_foreign.store(waiting, Ordering::Release);
+    }
+
+    fn awaits_foreign(&self) -> bool {
+        self.awaits_foreign.load(Ordering::Acquire)
     }
 
     fn register_pending_event(&self, id: u64) {

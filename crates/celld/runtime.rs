@@ -2249,9 +2249,26 @@ fn inbound_parent(job: &crate::WorkerJob) -> Option<crate::telemetry::ParentCont
 }
 
 /// An op in flight, carrying the id of the promise it will resolve.
-type PendingOp = std::pin::Pin<
-    Box<dyn std::future::Future<Output = (u64, Result<asyncrt::OpOut, String>)> + Send>,
->;
+///
+/// A struct rather than a boxed `async` block so the id stays readable while
+/// the op waits: a cancelled request hands its ops to a waiter by id
+/// (`js::InFlight::hand_orphaned_ops`).
+struct PendingOp {
+    id: u64,
+    future: asyncrt::OpFuture,
+}
+
+impl std::future::Future for PendingOp {
+    type Output = (u64, Result<asyncrt::OpOut, String>);
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let id = self.id;
+        self.future.as_mut().poll(cx).map(|result| (id, result))
+    }
+}
 
 /// The ops one request is waiting on. Per request, not per isolate: that is
 /// what deleting the pump means, and it is why no attribution table exists.
@@ -2259,7 +2276,7 @@ type Ops = futures_util::stream::FuturesUnordered<PendingOp>;
 
 fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
     for (id, future) in started {
-        ops.push(Box::pin(async move { (id, future.await) }));
+        ops.push(PendingOp { id, future });
     }
 }
 
@@ -2270,6 +2287,32 @@ fn adopt(ops: &mut Ops, started: Vec<js::Op>) {
 fn abort_ops(ops: &mut Ops, entry: &mut js::InFlight) {
     ops.clear();
     entry.abandon();
+}
+
+/// Fork: a cancelled Worker request gives the ops it still waits on to a
+/// request of its isolate that awaits a promise only another request can
+/// settle, before the rest are cancelled. See `js::InFlight::hand_orphaned_ops`.
+fn hand_orphaned_ops(ops: &mut Ops, entry: &mut js::InFlight) {
+    if ops.is_empty() {
+        return;
+    }
+    let pending: Vec<js::Op> = std::mem::take(ops)
+        .into_iter()
+        .map(|op| (op.id, op.future))
+        .collect();
+    let before = pending.len();
+    let kept = entry.hand_orphaned_ops(pending);
+    let handed = before - kept.len();
+    if handed > 0 {
+        crate::waits::count(&crate::waits::HANDLER_ORPHANS_HANDED);
+        tracing::info!(
+            event = "handler_ops_handed",
+            request_id = entry.request_id().map(js::request_id_string),
+            ops = handed,
+            "a cancelled Worker request handed its operations to a request that awaits them"
+        );
+    }
+    adopt(ops, kept);
 }
 
 /// Drive one stateless request to completion, one turn at a time.
@@ -2396,7 +2439,14 @@ async fn drive_worker(
 
     while !entry.finished() {
         let woke = wake_with_cross_entry_gate(&mut ops, &mut entry, budget).await;
-        let started = match idle.observe(woke, slot, &entry) {
+        let woke = idle.observe(woke, slot, &entry);
+        // Fork: a request that polls with nothing of its own outstanding
+        // awaits another request's promise; a cancelled creator hands it the
+        // ops that settle it.
+        entry
+            .io_context()
+            .set_awaits_foreign(matches!(woke, Wake::Poll) && !entry.has_refed_ops());
+        let started = match woke {
             Wake::Op(op, result) => {
                 slot.turn(|worker| worker.turn_deliver(&mut entry, op, result))
                     .await
@@ -2443,6 +2493,11 @@ async fn drive_worker(
             }
             Wake::Poll => slot.turn(|worker| worker.turn_poll(&mut entry)).await,
         };
+        // Fork: a client cancel, in this turn or in an op's turn, kept the
+        // ops for a request of the isolate that awaits them.
+        if entry.take_orphans_offered() && !entry.keeps_native_ops() {
+            hand_orphaned_ops(&mut ops, &mut entry);
+        }
         if entry.keeps_native_ops() {
             adopt(&mut ops, started);
         } else {
@@ -3505,10 +3560,13 @@ fn adopt_cell_ops_for_test(
         let probe = observer
             .take()
             .map(|observer| NativeOpDropProbe(Some(observer)));
-        ops.push(Box::pin(async move {
-            let _probe = probe;
-            (id, future.await)
-        }));
+        ops.push(PendingOp {
+            id,
+            future: Box::pin(async move {
+                let _probe = probe;
+                future.await
+            }),
+        });
     }
 }
 

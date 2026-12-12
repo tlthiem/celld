@@ -38,6 +38,9 @@ pub static TUNNEL_PROBES_FAILED: AtomicU64 = AtomicU64::new(0);
 pub static HANDLER_IDLE_SLOW: AtomicU64 = AtomicU64::new(0);
 /// Worker requests failed after `CELLD_HANDLER_IDLE_MS` in that state.
 pub static HANDLER_IDLE_EXPIRED: AtomicU64 = AtomicU64::new(0);
+/// Cancelled Worker requests whose outstanding operations went to a request
+/// of the isolate that awaited a promise only another request could settle.
+pub static HANDLER_ORPHANS_HANDED: AtomicU64 = AtomicU64::new(0);
 /// Local answers that waited more than [`SLOW`] at the output gate for the
 /// durability proof of the write they reveal.
 pub static GATE_SLOW: AtomicU64 = AtomicU64::new(0);
@@ -61,6 +64,7 @@ pub fn state_json() -> serde_json::Value {
         "tunnel_probes_failed": TUNNEL_PROBES_FAILED.load(Ordering::Relaxed),
         "handler_idle_over_1s": HANDLER_IDLE_SLOW.load(Ordering::Relaxed),
         "handler_idle_expired": HANDLER_IDLE_EXPIRED.load(Ordering::Relaxed),
+        "handler_ops_handed": HANDLER_ORPHANS_HANDED.load(Ordering::Relaxed),
         "gate_over_1s": GATE_SLOW.load(Ordering::Relaxed),
         "owner_wait_over_1s": OWNER_WAIT_SLOW.load(Ordering::Relaxed),
         "public_over_deadline": PUBLIC_SLOW.load(Ordering::Relaxed),
