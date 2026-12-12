@@ -267,7 +267,7 @@ is not affected.
 One section for each fork release, newest first. Each section has one
 subsection for each area of work.
 
-### Unreleased
+### 0.6.3-fc.11
 
 Based on 0.6.3-fc.10. No lease timing, takeover rule, bucket format or peer
 protocol change. New: `CELLD_OPERATOR_TOKEN`, the egress guard,
