@@ -627,6 +627,9 @@ pub struct CompactionConfig {
     /// distance, so large rows do not accumulate a long uncompacted tail.
     pub min_bytes: u64,
     pub concurrency: usize,
+    /// Fork: the longest a durable write waits for its fold, in ms, 0 for no
+    /// bound (`CELLD_LTX_COMPACTION_MAX_AGE_S`). See [`age_rule`].
+    pub max_age_ms: u64,
 }
 
 /// The node settings that [`LtxRepl`] fixes at construction from the
@@ -721,6 +724,17 @@ struct CellCompaction {
     base_txid: u64,
     min_txids: u64,
     min_bytes: u64,
+    /// Fork: the age rule. `max_age_ms` 0 turns it off. `pending_since_ms`
+    /// is the monotonic time the oldest unfolded durable write was seen
+    /// (0: none), `age_settled_txid` the durable position at which a round
+    /// found nothing to fold, so an invisible tail does not requeue forever,
+    /// `age_timer_armed` whether a timer waits for the bound, `timers` the
+    /// group that owns that timer.
+    max_age_ms: u64,
+    pending_since_ms: AtomicU64,
+    age_settled_txid: AtomicU64,
+    age_timer_armed: AtomicBool,
+    timers: TaskGroup,
     /// L0 bytes uploaded since the last fold, the size trigger's measure.
     pending_bytes: AtomicU64,
     compacted_txid: AtomicU64,
@@ -1266,6 +1280,7 @@ pub struct LtxRepl {
     compaction_queue: Option<mpsc::UnboundedSender<CompactionWork>>,
     compaction_min_txids: u64,
     compaction_min_bytes: u64,
+    compaction_max_age_ms: u64,
     /// Restore a taken-over cell by paging its pages in on demand (a fault-in
     /// SQLite VFS) instead of downloading the whole chain, and continue its
     /// chain from the cut. On unless `CELLD_LTX_PAGED=0`.
@@ -1449,6 +1464,7 @@ impl LtxRepl {
                 min_txids,
                 min_bytes: COMPACTION_MAX_INPUT_BYTES / 2,
                 concurrency,
+                max_age_ms: 0,
             }),
             0,
             deterministic_ltx_host(),
@@ -1605,6 +1621,7 @@ impl LtxRepl {
             compaction_queue,
             compaction_min_txids: compaction.map_or(0, |config| config.min_txids),
             compaction_min_bytes: compaction.map_or(u64::MAX, |config| config.min_bytes),
+            compaction_max_age_ms: compaction.map_or(0, |config| config.max_age_ms),
             paged_restore: AtomicBool::new(config.paged_restore),
             paged_fleet: AtomicBool::new(false),
             paged_min_bytes: AtomicU64::new(config.paged_min_bytes),
@@ -2726,6 +2743,11 @@ impl LtxRepl {
                     base_txid: continuation.map_or(1, |(txid, _)| txid.0),
                     min_txids: self.compaction_min_txids,
                     min_bytes: self.compaction_min_bytes,
+                    max_age_ms: self.compaction_max_age_ms,
+                    pending_since_ms: AtomicU64::new(0),
+                    age_settled_txid: AtomicU64::new(0),
+                    age_timer_armed: AtomicBool::new(false),
+                    timers: self.tasks.clone(),
                     pending_bytes: AtomicU64::new(0),
                     compacted_txid: AtomicU64::new(0),
                     retry_after_ms: AtomicU64::new(0),
@@ -4216,12 +4238,115 @@ fn maybe_queue_compaction(handle: &CellHandle, durable_txid: u64) {
     let Some(compaction) = &handle.compaction else {
         return;
     };
-    let due_by_txids = durable_txid
-        .saturating_sub(compaction.compacted_txid.load(Ordering::SeqCst))
-        >= compaction.min_txids;
+    let durable_txid = durable_txid.max(handle.durable_txid.load(Ordering::SeqCst));
+    let compacted_txid = compaction.compacted_txid.load(Ordering::SeqCst);
+    let due_by_txids = durable_txid.saturating_sub(compacted_txid) >= compaction.min_txids;
     let due_by_bytes = compaction.pending_bytes.load(Ordering::SeqCst) >= compaction.min_bytes;
+    let due_by_age = note_pending_age(compaction, durable_txid, compacted_txid);
     if due_by_txids || due_by_bytes {
         enqueue_compaction(handle, "threshold");
+    } else if due_by_age {
+        enqueue_compaction(handle, "age");
+    }
+    arm_age_timer(handle);
+}
+
+/// Fork: the age rule of compaction, as a pure step. `pending_since_ms` is
+/// the monotonic time the oldest unfolded durable write was seen, 0 for
+/// none; `baseline_txid` the highest position known to need no fold (the
+/// last fold, or a round that found nothing visible). Returns the new mark
+/// and whether a fold is due: a write that has waited `max_age_ms` is
+/// folded, so every write older than that is covered by a restore point,
+/// and a cell without new writes gets no new point.
+fn age_rule(
+    max_age_ms: u64,
+    pending_since_ms: u64,
+    now_ms: u64,
+    durable_txid: u64,
+    baseline_txid: u64,
+) -> (u64, bool) {
+    if max_age_ms == 0 || durable_txid <= baseline_txid {
+        return (0, false);
+    }
+    let since = if pending_since_ms == 0 {
+        now_ms.max(1)
+    } else {
+        pending_since_ms
+    };
+    (since, now_ms.saturating_sub(since) >= max_age_ms)
+}
+
+/// Apply [`age_rule`] to a cell's mark. Returns whether a fold is due.
+fn note_pending_age(compaction: &CellCompaction, durable_txid: u64, compacted_txid: u64) -> bool {
+    let baseline = compacted_txid.max(compaction.age_settled_txid.load(Ordering::SeqCst));
+    let current = compaction.pending_since_ms.load(Ordering::SeqCst);
+    let (since, due) = age_rule(
+        compaction.max_age_ms,
+        current,
+        asyncrt::mono_ms(),
+        durable_txid,
+        baseline,
+    );
+    // A racing caller that set the mark first keeps its older time.
+    if since == 0 || current == 0 {
+        let _ = compaction.pending_since_ms.compare_exchange(
+            current,
+            since,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+    due
+}
+
+/// Fork: one timer per cell with unfolded writes, so a write after which
+/// nothing happens is still folded once it reaches the age bound. The timer
+/// calls [`maybe_queue_compaction`], which arms the next one while writes
+/// stay unfolded.
+fn arm_age_timer(handle: &CellHandle) {
+    let Some(compaction) = &handle.compaction else {
+        return;
+    };
+    let since = compaction.pending_since_ms.load(Ordering::SeqCst);
+    if compaction.max_age_ms == 0
+        || since == 0
+        || compaction.cancelled.load(Ordering::SeqCst)
+        || compaction.age_timer_armed.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let due_at = since.saturating_add(compaction.max_age_ms);
+    let now = asyncrt::mono_ms();
+    // Already due (a fold is queued or running): look again one bound later.
+    let wait = if due_at > now {
+        due_at - now
+    } else {
+        compaction.max_age_ms
+    };
+    let cell = Arc::downgrade(handle);
+    let stop = compaction.timers.stop_token();
+    let spawned = compaction
+        .timers
+        .spawn_owned("ltx_compaction_age", async move {
+            asyncrt::select_biased! {
+                "a stop signal that ties the age timer prevents another compaction round";
+                _ = stop.stopped() => return,
+                _ = asyncrt::sleep(Duration::from_millis(wait)) => {},
+            }
+            let Some(cell) = cell.upgrade() else {
+                return;
+            };
+            if let Some(compaction) = &cell.compaction {
+                compaction.age_timer_armed.store(false, Ordering::SeqCst);
+                if compaction.cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+            }
+            let durable_txid = cell.durable_txid.load(Ordering::SeqCst);
+            maybe_queue_compaction(&cell, durable_txid);
+        });
+    if !spawned {
+        compaction.age_timer_armed.store(false, Ordering::SeqCst);
     }
 }
 
@@ -4478,6 +4603,28 @@ async fn compact_cell(
         compaction.retry_after_ms.store(0, Ordering::SeqCst);
         None
     };
+    // Fork: the age rule's mark. Writes the round folded need no fold; the
+    // writes left became durable after the round listed its sources, so
+    // their age counts from its start. A round that found nothing visible
+    // settles the age rule at the position it started from.
+    match outcome {
+        CompactionOutcome::Advanced => {
+            let left = handle.durable_txid.load(Ordering::SeqCst)
+                > compaction.compacted_txid.load(Ordering::SeqCst);
+            compaction
+                .pending_since_ms
+                .store(if left { started.max(1) } else { 0 }, Ordering::SeqCst);
+        }
+        CompactionOutcome::Current => {
+            compaction
+                .age_settled_txid
+                .fetch_max(source_at_start.0, Ordering::SeqCst);
+            if handle.durable_txid.load(Ordering::SeqCst) <= source_at_start.0 {
+                compaction.pending_since_ms.store(0, Ordering::SeqCst);
+            }
+        }
+        CompactionOutcome::Failed | CompactionOutcome::Cancelled => {}
+    }
     // Publish the delay before admitting another ship-triggered attempt.
     compaction.queued.store(false, Ordering::SeqCst);
 
@@ -4540,6 +4687,12 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
     let min_txids = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_TXIDS", 256)?;
     let min_mb: u64 = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MIN_MB", 32)?;
     let concurrency = crate::env_vars::with_default("CELLD_LTX_COMPACTIONS", 2)?;
+    // Fork: 0 (the default) keeps upstream's rule, folds by count and size.
+    let max_age_s: u64 = crate::env_vars::with_default("CELLD_LTX_COMPACTION_MAX_AGE_S", 0)?;
+    anyhow::ensure!(
+        max_age_s <= 86_400,
+        "CELLD_LTX_COMPACTION_MAX_AGE_S must be between 0 and 86400"
+    );
     anyhow::ensure!(
         min_mb > 0 && min_mb << 20 <= COMPACTION_MAX_INPUT_BYTES,
         "CELLD_LTX_COMPACTION_MIN_MB must be between 1 and {}",
@@ -4554,6 +4707,7 @@ fn compaction_config_from_env() -> anyhow::Result<Option<CompactionConfig>> {
         min_txids: min_txids as u64,
         min_bytes: min_mb << 20,
         concurrency,
+        max_age_ms: max_age_s.saturating_mul(1000),
     }))
 }
 
@@ -5555,3 +5709,33 @@ impl Drop for LtxRepl {
 
 #[cfg(celld_internal_tests)]
 include!(env!("CELLD_INTERNAL_LTX_REPL_OBSERVERS"));
+
+#[cfg(test)]
+mod age_rule_tests {
+    use super::age_rule;
+
+    #[test]
+    fn off_or_nothing_pending_keeps_no_mark() {
+        assert_eq!(age_rule(0, 0, 10_000, 9, 3), (0, false));
+        assert_eq!(age_rule(0, 500, 10_000, 9, 3), (0, false));
+        assert_eq!(age_rule(60_000, 0, 10_000, 3, 3), (0, false));
+        // A fold caught up: the mark clears.
+        assert_eq!(age_rule(60_000, 500, 10_000, 3, 3), (0, false));
+        assert_eq!(age_rule(60_000, 500, 10_000, 2, 3), (0, false));
+    }
+
+    #[test]
+    fn the_first_unfolded_write_starts_the_clock() {
+        assert_eq!(age_rule(60_000, 0, 10_000, 4, 3), (10_000, false));
+        // A clock at 0 still marks.
+        assert_eq!(age_rule(60_000, 0, 0, 4, 3), (1, false));
+    }
+
+    #[test]
+    fn later_writes_keep_the_oldest_mark_and_the_bound_makes_it_due() {
+        assert_eq!(age_rule(60_000, 10_000, 30_000, 9, 3), (10_000, false));
+        assert_eq!(age_rule(60_000, 10_000, 69_999, 9, 3), (10_000, false));
+        assert_eq!(age_rule(60_000, 10_000, 70_000, 9, 3), (10_000, true));
+        assert_eq!(age_rule(60_000, 10_000, 500_000, 9, 3), (10_000, true));
+    }
+}

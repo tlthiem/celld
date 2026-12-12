@@ -268,7 +268,8 @@ subsection for each area of work.
 ### Unreleased
 
 Based on 0.6.3-fc.10. No lease timing, takeover rule, bucket format or peer
-protocol change. New: `CELLD_OPERATOR_TOKEN`, the egress guard.
+protocol change. New: `CELLD_OPERATOR_TOKEN`, the egress guard,
+`CELLD_LTX_COMPACTION_MAX_AGE_S`.
 
 #### A waiter of a cancelled request's promise got no answer
 
@@ -393,6 +394,52 @@ A waiting node (no deployment) answers `POST /shutdown` with `401` without
 the token and stops with it. Against this branch, the runtime's signed
 `POST /reload?soft=1` answers `200`, the same headers again `401`
 (replay), headers signed for another node `401`.
+
+#### A quiet database went long without a restore point
+
+**What happened.** A restore point is an L1 object: compaction folds a
+cell's durable writes (L0 objects and node bundles) into one, at
+`CELLD_LTX_COMPACTION_MIN_TXIDS` transactions (256; firecell sets 16) or
+32 MiB, at handoff and at crash recovery. A database with a few writes an
+hour folded once a day or less, so a row written an hour ago was durable
+but had no restore point, and a restore to "just before the mistake" landed
+on a point from long before it.
+
+**The patch.** `CELLD_LTX_COMPACTION_MAX_AGE_S` (0, the default, keeps the
+upstream rule). With a value, the oldest durable write that no fold covers
+is folded at the latest that many seconds after the node saw it durable
+(`age_rule` and `arm_age_timer` in `crates/celld/ltx_repl.rs`). The cell
+keeps a mark (monotonic time of the first unfolded write) and one timer
+while writes are unfolded; a fold clears the mark, or moves it to the
+round's start when writes landed during the round. A cell without new
+writes has no mark and no timer, so it gets no new point. A round that
+finds nothing visible to fold settles the rule at that position, so a tail
+the overlay cannot see does not requeue every bound. Logged as
+`ltx_compaction trigger="age"`. Between 0 and 86400; another value stops
+the node at start.
+
+**Cost.** One L1 object per fold, as before; the bucket keeps them for the
+retention window like the others, and epoch GC removes them with their
+epoch. Only a cell that writes, but fewer than the threshold per bound,
+folds more often: with a 60 s bound and 16 transactions, at most one
+object a minute per writing cell instead of one per 16 transactions. A cell
+with one write a minute goes from 90 to 1440 objects a day; a busy cell
+reaches the threshold first and is unchanged; an idle cell is unchanged.
+Each fold also lists the epoch's L1 objects once, as every fold does.
+
+**For a firecell release.** The runtime sets
+`CELLD_LTX_COMPACTION_MAX_AGE_S=60` for celld, unless the operator set it,
+beside `CELLD_LTX_COMPACTION_MIN_TXIDS=16`. An older celld ignores the
+variable. No order to keep.
+
+**Verify.** `cargo test -p celld --lib age_rule`. `scripts/smoke.sh`
+(`restore points by age`): one D1 write on `celld dev`, then 5 s.
+
+| | without the bound (as upstream) | `CELLD_LTX_COMPACTION_MAX_AGE_S=2` |
+| --- | --- | --- |
+| L1 objects after one write | 0 | 1 (`trigger="age"`, txids 1-2) |
+| 3 s later, no write | | still 1 |
+| after a second write | | 2 |
 
 ### 0.6.3-fc.10
 

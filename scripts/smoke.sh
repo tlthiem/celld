@@ -4,8 +4,9 @@
 # is the check that the built binary serves Workers, Durable Objects, KV, D1,
 # R2 and WebSockets, that a cell keeps its state across a restart, that
 # `celld dev` rebuilds after an edit, that a node without a deployment
-# answers on both listeners, and that the operator token and the egress guard
-# keep the internal listener closed.
+# answers on both listeners, that the operator token and the egress guard
+# keep the internal listener closed, and that a quiet database gets a
+# restore point within CELLD_LTX_COMPACTION_MAX_AGE_S.
 #
 #   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
 #
@@ -146,6 +147,45 @@ expect "insert" '{"id":1,"changes":1}' \
 expect "count" '{"count":1}' "$(curl -fsS "$base/count")"
 stop
 echo "ok d1"
+
+# The age rule of compaction (fork): with CELLD_LTX_COMPACTION_MAX_AGE_S a
+# single write becomes a restore point (an L1 object) within the bound, and
+# a database without new writes gets no further point. Without it, one write
+# stays below the 256-transaction threshold. Reads the local object store,
+# so it needs the sqlite3 CLI.
+if command -v sqlite3 >/dev/null; then
+  l1_objects() {
+    sqlite3 "$work/d1/.celld/dev/objects.sqlite3" \
+      "select count(*) from objects where key like 'cells/__D1Database:%/ltx/%/0001/%'"
+  }
+  insert() {
+    curl -fsS -o /dev/null -X POST -H 'content-type: application/json' \
+      --data '{"name":"a","message":"hi"}' "$base/"
+  }
+  for age in 0 2; do
+    rm -rf "$work/d1/.celld"
+    export CELLD_LTX_COMPACTION_MAX_AGE_S=$age
+    start d1
+    insert
+    sleep 5
+    if [ "$age" = 0 ]; then
+      expect "restore points after one write, no age bound" "0" "$(l1_objects)"
+    else
+      expect "restore points after one write, 2 s bound" "1" "$(l1_objects)"
+      sleep 3
+      expect "no new point without a write" "1" "$(l1_objects)"
+      insert
+      sleep 4
+      expect "a point for the second write" "2" "$(l1_objects)"
+      grep -q 'trigger="age"' "$work/d1.log" || fail "no ltx_compaction line with trigger=age"
+    fi
+    stop
+  done
+  unset CELLD_LTX_COMPACTION_MAX_AGE_S
+  echo "ok restore points by age"
+else
+  echo "skip restore points by age: needs sqlite3"
+fi
 
 start r2
 expect "put" "204" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \

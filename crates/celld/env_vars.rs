@@ -347,6 +347,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_DEPLOY_QUIESCE_MS",
         "CELLD_HANDLER_IDLE_MS",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
+        "CELLD_LTX_COMPACTION_MAX_AGE_S",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
         "CELLD_LOG_HEDGE_MS",
