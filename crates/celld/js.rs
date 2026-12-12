@@ -6941,6 +6941,9 @@ ops! { OP_NAMES, install_op_functions,
         "__actor_abort" => op_actor_abort,
         "__cron_plan" => op_cron_plan,
         "__kv_blob" => op_kv_blob,
+        "__cache_put" => op_cache_put,
+        "__cache_match" => op_cache_match,
+        "__cache_delete" => op_cache_delete,
         "__process_exit" => op_process_exit,
         "__storage_delete" => storage_ops::op_storage_delete,
         "__storage_delete_many" => storage_ops::op_storage_delete_many,
@@ -7123,6 +7126,67 @@ fn op_kv_blob(
         }
     });
     rv.set(promise_for(scope, id));
+}
+
+/// Fork: the script an op runs for, which scopes its Cache API entries.
+fn cache_script(scope: &mut v8::PinScope) -> String {
+    scope
+        .get_slot::<Arc<ActorRuntimeState>>()
+        .map(|state| state.script_name.clone())
+        .unwrap_or_default()
+}
+
+/// `__cache_put(cache, url, meta, bytes, ttlMs)`: whether the node kept it.
+fn op_cache_put(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cache = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let meta = args.get(2).to_rust_string_lossy(scope);
+    let body = view_bytes(args.get(3)).unwrap_or_default();
+    let ttl_ms = args
+        .get(4)
+        .number_value(scope)
+        .filter(|ms| ms.is_finite() && *ms > 0.0)
+        .map_or(0, |ms| ms as u64);
+    let script = cache_script(scope);
+    let stored = crate::edge_cache::put(&script, &cache, &url, &meta, body, ttl_ms);
+    rv.set(v8::Boolean::new(scope, stored).into());
+}
+
+/// `__cache_match(cache, url)`: `[meta, bytes, remainingMs]` or undefined.
+fn op_cache_match(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cache = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let script = cache_script(scope);
+    let Some((meta, body, remaining_ms)) = crate::edge_cache::get(&script, &cache, &url) else {
+        rv.set(v8::undefined(scope).into());
+        return;
+    };
+    let meta = v8::String::new(scope, &meta).unwrap();
+    let body = bytes_value(scope, body.to_vec());
+    let remaining = v8::Number::new(scope, remaining_ms as f64);
+    let found = v8::Array::new_with_elements(scope, &[meta.into(), body, remaining.into()]);
+    rv.set(found.into());
+}
+
+/// `__cache_delete(cache, url)`: whether a live entry was removed.
+fn op_cache_delete(
+    scope: &mut v8::PinScope,
+    args: v8::FunctionCallbackArguments,
+    mut rv: v8::ReturnValue<v8::Value>,
+) {
+    let cache = args.get(0).to_rust_string_lossy(scope);
+    let url = args.get(1).to_rust_string_lossy(scope);
+    let script = cache_script(scope);
+    let deleted = crate::edge_cache::delete(&script, &cache, &url);
+    rv.set(v8::Boolean::new(scope, deleted).into());
 }
 
 /// Create a JS promise for an async op `id` and return it to JS.
@@ -12727,6 +12791,10 @@ fn make_incoming_request<'s>(
     let f = internal_function(tc, "__makeIncomingRequest")?;
     let url = v8::String::new(tc, url).unwrap();
     let method = v8::String::new(tc, method).unwrap();
+    let cf: v8::Local<v8::Value> = match crate::cf_headers::incoming_cf(headers) {
+        Some(cf) => v8::String::new(tc, &cf).unwrap().into(),
+        None => v8::undefined(tc).into(),
+    };
     let headers = v8::String::new(
         tc,
         &serde_json::to_string(headers).unwrap_or_else(|_| "[]".into()),
@@ -12749,7 +12817,14 @@ fn make_incoming_request<'s>(
     f.call(
         tc,
         recv,
-        &[url.into(), method.into(), body, headers.into(), stream_id],
+        &[
+            url.into(),
+            method.into(),
+            body,
+            headers.into(),
+            stream_id,
+            cf,
+        ],
     )
     .ok_or_else(|| anyhow!("__makeIncomingRequest threw"))
 }

@@ -82,7 +82,9 @@ The fork checks a change with these steps:
   restart, KV, D1, R2, a hibernating WebSocket, a promise that requests of
   one isolate share (`scripts/smoke/shared`), a node without a deployment
   (its answers on both listeners, and `POST /shutdown`), the operator token
-  and the egress guard (`scripts/smoke/egress`), and a self-test
+  and the egress guard (`scripts/smoke/egress`), restore points of a quiet
+  D1 database, the Cache API and `request.cf` (`scripts/smoke/cache`), and a
+  self-test
   Worker (`scripts/smoke/selftest`) that checks Web Crypto against fixed
   vectors, compression, HTMLRewriter, URLPattern, `cloudflare:email`, and
   outbound HTTP and TLS.
@@ -269,7 +271,8 @@ subsection for each area of work.
 
 Based on 0.6.3-fc.10. No lease timing, takeover rule, bucket format or peer
 protocol change. New: `CELLD_OPERATOR_TOKEN`, the egress guard,
-`CELLD_LTX_COMPACTION_MAX_AGE_S`.
+`CELLD_LTX_COMPACTION_MAX_AGE_S`, `CELLD_CACHE_MB`,
+`CELLD_CF_COUNTRY_HEADER`.
 
 #### A waiter of a cancelled request's promise got no answer
 
@@ -440,6 +443,59 @@ variable. No order to keep.
 | L1 objects after one write | 0 | 1 (`trigger="age"`, txids 1-2) |
 | 3 s later, no write | | still 1 |
 | after a second write | | 2 |
+
+#### The Cache API always missed, and `request.cf` was empty
+
+**What happened.** Upstream accepts `caches.default` and `caches.open()`
+with Workerd's validation and misses every match, because celld has no
+edge cache; `request.cf` is `{}` because celld cannot prove edge metadata.
+A Worker that caches a rendered page or an upstream response did all its
+work on every request, and one that reads `request.cf.country` saw
+`undefined`.
+
+**The patch.** `CELLD_CACHE_MB` (0, the default, keeps upstream's
+always-miss cache): an in-memory store per node (`crates/celld/edge_cache.rs`,
+ops `__cache_put`, `__cache_match`, `__cache_delete`, `js/cache.js`), least
+recently used entry evicted first, an entry above a quarter of the bound not
+kept. Entries are scoped to the script and the cache name, so Workers do not
+read each other's and `caches.default` is separate from `caches.open(name)`.
+What is kept follows Cloudflare's rules for `cache.put`: `no-store`,
+`no-cache` and `private` refuse; `private=Set-Cookie` keeps the response
+without the header; another Set-Cookie refuses; the lifetime is `s-maxage`,
+`max-age`, `Expires`, then Cloudflare's default edge TTL by status (2 h for
+200/206/301, 20 min for 302/303, 3 min for 404/410, none for others). A
+match honours Vary on the headers the put saw, answers If-None-Match and
+If-Modified-Since with 304 and sets `cf-cache-status: HIT`; `delete` is
+true for a live entry. `/state` reports `cache` (bytes, entries, hits,
+misses, stored, evicted). Not done: Range requests get the whole response
+(Cloudflare answers 206), no `Cache-Tag` purge, nothing shared between
+nodes (Cloudflare's cache is per data center too), entries die with the
+process.
+
+`CELLD_CF_COUNTRY_HEADER` (unset by default): the named request header,
+two letters or digits, becomes `request.cf.country` of a request that
+arrives on the public listener (`crates/celld/cf_headers.rs`). Set it only
+behind a proxy that sets that header and removes a client's own: without
+one, any client chooses its country. No other `cf` field is filled.
+
+**For a firecell release.** The runtime sets `CELLD_CACHE_MB` (it uses 64,
+unless the operator set it) and `CELLD_CF_COUNTRY_HEADER=cf-ipcountry`; it
+always removes a client's `cf-ipcountry` and sets its own from the node's
+GeoIP lookup, or from the country header of a trusted proxy configured for
+the request log. Runtime first or celld first both work: an older celld
+ignores both variables and keeps `cf-ipcountry` as a plain header, an older
+runtime sets neither. The cache costs node memory up to the bound.
+
+**Verify.** `cargo test -p celld --lib edge_cache` and
+`cargo test -p celld --lib cf_headers`; `scripts/smoke.sh` (`cache and request.cf`, worker
+`scripts/smoke/cache`).
+
+| `celld dev` with `CELLD_CACHE_MB=8`, `CELLD_CF_COUNTRY_HEADER=cf-ipcountry` | 0.6.3-fc.8 | this branch |
+| --- | --- | --- |
+| put with `max-age=60`, then match | `miss` | `200 HIT body at ...` |
+| `request.cf` with `cf-ipcountry: DE` | `{}` | `{"country":"DE"}` |
+| match after `max-age=2` ran out | | `miss` |
+| match with `If-None-Match: "v1"` | | `304` |
 
 ### 0.6.3-fc.10
 

@@ -348,6 +348,7 @@ pub fn validate() -> anyhow::Result<()> {
         "CELLD_HANDLER_IDLE_MS",
         "CELLD_LOCAL_CACHE_MAX_BYTES",
         "CELLD_LTX_COMPACTION_MAX_AGE_S",
+        "CELLD_CACHE_MB",
         "CELLD_LTX_TRUNCATE_PAGES",
         "CELLD_LTX_RETENTION_SECS",
         "CELLD_LOG_HEDGE_MS",
@@ -390,6 +391,8 @@ pub fn validate() -> anyhow::Result<()> {
         }
     }
     crate::operator_auth::validate()?;
+    crate::edge_cache::validate()?;
+    crate::cf_headers::validate()?;
     if let Some(node) = value("CELLD_NODE")? {
         crate::machine::validate_node_name(&node).map_err(|error| anyhow!("CELLD_NODE {error}"))?;
     }

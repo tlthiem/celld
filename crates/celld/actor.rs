@@ -1963,6 +1963,8 @@ impl AppHandle {
         state["operator"] = crate::operator_auth::state_json();
         // Fork: Worker connections refused before they reached a listener.
         state["egress_guard"] = crate::egress_guard::state_json();
+        // Fork: the Cache API store.
+        state["cache"] = crate::edge_cache::state_json();
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.

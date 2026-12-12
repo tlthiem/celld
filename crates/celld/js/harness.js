@@ -537,15 +537,18 @@ globalThis.Request = class Request {
 };
 const __makeRequest = __celld.__makeRequest = (
   url, method, body, headersJson = "[]", signal = undefined,
-  incomingSignal = false,
+  incomingSignal = false, cfJson = undefined,
 ) => new Request(url, {
   // The raw header JSON, not a parsed object: an incoming request whose
   // handler never reads `.headers` (a hello world, or a Worker that only
   // routes to a cell) then never parses it. See `get headers()`.
-  // celld cannot prove Cloudflare edge metadata, so the object stays empty.
-  // In particular, no client-controlled header becomes a country or a colo;
-  // the forwarded-authority trust flag does not establish geolocation trust.
-  method, body, __headersJson: headersJson, signal, cf: {},
+  // celld cannot prove Cloudflare edge metadata, so the object stays empty,
+  // except for what a trusted proxy vouches for: the host passes `cfJson`
+  // only when CELLD_CF_COUNTRY_HEADER names the header that proxy sets
+  // (fork, cf_headers.rs). No other client header becomes a country or a
+  // colo; the forwarded-authority trust flag does not establish it.
+  method, body, __headersJson: headersJson, signal,
+  cf: cfJson === undefined ? {} : JSON.parse(cfJson),
   __celldIncomingSignal: incomingSignal,
 });
 const __fmt = (a) => a.map((x) => {
@@ -5347,11 +5350,11 @@ const __attachResponseRequestCancellation = (
 // reads, so the whole body is never resident. `request.body` is a stream
 // in both cases.
 __celld.__makeIncomingRequest = (
-  url, method, body, headersJson, streamId,
+  url, method, body, headersJson, streamId, cfJson = undefined,
 ) => __makeRequest(
   url, method,
   streamId === undefined ? body : new CelldHttpBodyStream(streamId),
-  headersJson, undefined, true);
+  headersJson, undefined, true, cfJson);
 const __dispatchTo = __celld.__dispatchTo = async (
   scope, url, method, body, headersJson, requestId = null, bodyStreamId = null,
 ) => {

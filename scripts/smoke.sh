@@ -5,8 +5,9 @@
 # R2 and WebSockets, that a cell keeps its state across a restart, that
 # `celld dev` rebuilds after an edit, that a node without a deployment
 # answers on both listeners, that the operator token and the egress guard
-# keep the internal listener closed, and that a quiet database gets a
-# restore point within CELLD_LTX_COMPACTION_MAX_AGE_S.
+# keep the internal listener closed, that a quiet database gets a
+# restore point within CELLD_LTX_COMPACTION_MAX_AGE_S, and that the Cache
+# API and request.cf.country work when configured.
 #
 #   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
 #
@@ -186,6 +187,39 @@ if command -v sqlite3 >/dev/null; then
 else
   echo "skip restore points by age: needs sqlite3"
 fi
+
+# The Cache API and request.cf (fork). Without CELLD_CACHE_MB every match
+# misses and request.cf is empty, as upstream; with it, a put is served
+# until max-age runs out, and CELLD_CF_COUNTRY_HEADER turns the named
+# header into request.cf.country.
+start cache
+curl -fsS "$base/put?ttl=60" >/dev/null
+expect "no cache by default" "miss" "$(curl -fsS "$base/get")"
+expect "no cf by default" "{}" "$(curl -fsS -H 'cf-ipcountry: DE' "$base/cf")"
+stop
+export CELLD_CACHE_MB=8 CELLD_CF_COUNTRY_HEADER=cf-ipcountry
+start cache
+expect "a miss before the put" "miss" "$(curl -fsS "$base/get")"
+curl -fsS "$base/put?ttl=2" >/dev/null
+case "$(curl -fsS "$base/get")" in
+  "200 HIT body at "*) ;;
+  *) fail "cache hit: got '$(curl -fsS "$base/get")'" ;;
+esac
+expect "If-None-Match on a hit" "304 HIT " \
+  "$(curl -fsS -H 'if-none-match: "v1"' "$base/get")"
+sleep 2.5
+expect "max-age ran out" "miss" "$(curl -fsS "$base/get")"
+curl -fsS "$base/put?ttl=60" >/dev/null
+expect "delete a live entry" "true" "$(curl -fsS "$base/del")"
+expect "a miss after delete" "miss" "$(curl -fsS "$base/get")"
+expect "no-store" "not stored" "$(curl -fsS "$base/nostore")"
+expect "caches.open keeps its own entries" "named separate" "$(curl -fsS "$base/open")"
+expect "request.cf.country" '{"country":"DE"}' \
+  "$(curl -fsS -H 'cf-ipcountry: de' "$base/cf")"
+expect "no country without the header" "{}" "$(curl -fsS "$base/cf")"
+stop
+unset CELLD_CACHE_MB CELLD_CF_COUNTRY_HEADER
+echo "ok cache and request.cf"
 
 start r2
 expect "put" "204" "$(curl -s -o /dev/null -w '%{http_code}' -X PUT \
