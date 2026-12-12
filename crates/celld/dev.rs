@@ -891,11 +891,17 @@ async fn stop_child(child: &mut Child, internal: Option<&str>) {
             .timeout(Duration::from_secs(2))
             .build()
         {
-            Ok(client) => client
-                .post(format!("{internal}/shutdown?handoff=preserve"))
-                .send()
-                .await
-                .is_ok_and(|response| response.status().is_success()),
+            Ok(client) => {
+                let mut request = client.post(format!("{internal}/shutdown?handoff=preserve"));
+                // Fork: the child inherits CELLD_OPERATOR_TOKEN.
+                if let Ok(token) = std::env::var(crate::operator_auth::TOKEN_VARIABLE) {
+                    request = request.bearer_auth(token);
+                }
+                request
+                    .send()
+                    .await
+                    .is_ok_and(|response| response.status().is_success())
+            }
             Err(_) => false,
         }
     } else {

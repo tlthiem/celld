@@ -81,7 +81,8 @@ The fork checks a change with these steps:
   responses: a Worker, a rebuild after an edit, a Durable Object across a
   restart, KV, D1, R2, a hibernating WebSocket, a promise that requests of
   one isolate share (`scripts/smoke/shared`), a node without a deployment
-  (its answers on both listeners, and `POST /shutdown`), and a self-test
+  (its answers on both listeners, and `POST /shutdown`), the operator token
+  and the egress guard (`scripts/smoke/egress`), and a self-test
   Worker (`scripts/smoke/selftest`) that checks Web Crypto against fixed
   vectors, compression, HTMLRewriter, URLPattern, `cloudflare:email`, and
   outbound HTTP and TLS.
@@ -267,7 +268,7 @@ subsection for each area of work.
 ### Unreleased
 
 Based on 0.6.3-fc.10. No lease timing, takeover rule, bucket format or peer
-protocol change.
+protocol change. New: `CELLD_OPERATOR_TOKEN`, the egress guard.
 
 #### A waiter of a cancelled request's promise got no answer
 
@@ -305,6 +306,93 @@ promise (`CELLD_HANDLER_IDLE_MS=2000`).
 | --- | --- | --- |
 | answer | 500 after 2.0 s, `CELLD_HANDLER_IDLE_MS` | `waiter done timer 200` after 2.4 s |
 | the next request | answered by a new isolate | answered by the same isolate |
+
+#### The internal listener had no authentication
+
+**What happened.** The internal listener (`--internal-listen`, port 8081
+on a firecell node) answered `GET /state`, `POST /reload`,
+`POST /shutdown`, `/log-level`, `/rebalance/*`, `/evict/`, `/cell/`, `/do/`
+and the reads under `/introspect` and `/deployment` to anyone who could
+open a connection, as upstream does. Only the peer protocol (`/peer/*`,
+`/runtime/*`) and the actions under `/introspect` and `/deployment` checked
+the fleet signature. The node's own Worker code could open that connection:
+a `fetch` to a URL its client chose (`http://127.0.0.1:8081/shutdown`, a
+name that resolves to the node, or a redirect to either) stopped the node,
+and the same worked against another node's advertised address.
+
+**The patch.** Two parts.
+
+- `CELLD_OPERATOR_TOKEN` (`crates/celld/operator_auth.rs`). When the
+  variable is set, every route of the internal listener except the peer
+  protocol, and every route of a waiting node's internal listener
+  (`main/standby.rs`), needs `Authorization: Bearer <token>` or the fleet
+  signature of the peer protocol bound to this node
+  (`PeerAuth::authenticate_head_once`: head only, target checked, nonce
+  spent, so a captured signed request cannot be sent twice; `/introspect`
+  and `/deployment` keep their own full check and the gate leaves the nonce
+  to it). Anything else gets `401 {"error":"operator_unauthorized"}`. The
+  token is 32 to 512 printable ASCII characters; another value stops the
+  node at start. It is compared as a SHA-256 digest in constant time.
+  Unset, nothing changes. `/state` reports `operator.token_required` and
+  `operator.refused`; the first refusal and every 1024th are logged as
+  `operator_refused`. `celld dev` sends the token it passes to its node.
+- The egress guard (`crates/celld/egress_guard.rs`), always on. A Worker's
+  `fetch`, `connect()` (`cloudflare:sockets`) and outbound WebSocket are
+  refused when the destination is a guarded listener: an address of this
+  machine (loopback, unspecified, an interface address, IPv4-mapped forms
+  included) on the port of this node's internal or peer listener, or the
+  internal or peer address that a fleet node's lease advertises (by its
+  name, or by what that name resolves to, cached for 30 s). An IP literal
+  is checked before the request, a name when the client resolves it (a
+  reqwest resolver for `fetch`, our own resolution and connect for sockets
+  and WebSockets), and each followed redirect hop again, so DNS that
+  answers differently the second time gains nothing. The Worker sees
+  `fetch: 127.0.0.1:8081 is this node's internal or peer listener; a Worker
+  cannot connect to it`. `/state` counts refusals in `egress_guard.refused`.
+  Every other destination stays reachable: the node's public port, a
+  sidecar on loopback (the firecell runtime API on `127.0.0.1:7070`), any
+  other host.
+
+**Not changed.** The peer listener (`--peer-listen`, TLS, fleet signature)
+was not open and is untouched. The public listener behind the runtime's
+proxy (`127.0.0.1:8090`) stays reachable from the Worker: it serves the same
+application.
+
+**For a firecell release.** firecell-runtime sets `CELLD_OPERATOR_TOKEN` to
+a random value per runtime process (unless the operator sets it), sends it
+on its calls to its own celld (`/state`, `/log-level`, `/shutdown`,
+`/reload`, `/rebalance/*`, `/introspect`, `/deployment`), and signs its
+`/reload` calls to other nodes with the fleet secret. No compose or env
+file change. Roll the nodes one by one; there is no order to keep.
+
+| | celld fc.10 or older | this celld |
+| --- | --- | --- |
+| runtime without the token | as before | as before: no variable, no check |
+| runtime with the token | celld ignores the variable and the header | enforced |
+
+Across nodes during the roll, an old leader's unsigned `POST /reload` to an
+upgraded node gets 401; the deploy logs it and that node adopts the new
+version at its next poll (`CELLD_DEPLOY_POLL_S`, 30 s), as for any
+unreachable node. A new leader's signed call to an old node is accepted (the
+old node ignores the headers). The egress guard needs nothing.
+
+**Verify.** `cargo test -p celld --lib operator_auth` and `--lib egress_guard`.
+`scripts/smoke.sh` (`egress`), on `celld dev` with and without the token:
+
+| | 0.6.3-fc.8 (release build) | this branch |
+| --- | --- | --- |
+| Worker `fetch("http://127.0.0.1:<internal>/state")` | `200` | refused |
+| Worker `fetch("http://localhost:<internal>/state")` | `200` | refused |
+| Worker `POST` to `/shutdown` on the internal port | `200`, the node stopped | refused |
+| a redirect to `/shutdown`, a `connect()` to the internal port | not tried | refused |
+| Worker `fetch` to another local port | `200` | `200` |
+| `curl /state` without the token (token set) | `200` | `401` |
+| `curl /state` with the token | | `200` |
+
+A waiting node (no deployment) answers `POST /shutdown` with `401` without
+the token and stops with it. Against this branch, the runtime's signed
+`POST /reload?soft=1` answers `200`, the same headers again `401`
+(replay), headers signed for another node `401`.
 
 ### 0.6.3-fc.10
 

@@ -109,6 +109,16 @@ fn accept_key(key: &str) -> String {
 /// The caller owns the timeout: nothing here bounds how long a server may take
 /// to answer.
 pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
+    connect_with(url, extra, false).await
+}
+
+/// Fork: [`connect`] for a Worker's outbound socket, which the egress guard
+/// keeps away from the fleet's internal and peer listeners.
+pub async fn connect_guarded(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
+    connect_with(url, extra, true).await
+}
+
+async fn connect_with(url: &str, extra: HeaderMap, guarded: bool) -> Result<Connection, Error> {
     let url = url::Url::parse(url).context("parse WebSocket URL")?;
     // `fetch("http://…", { headers: { Upgrade: "websocket" } })` is the
     // Workers idiom for an outbound socket, and the only form a container
@@ -132,9 +142,12 @@ pub async fn connect(url: &str, extra: HeaderMap) -> Result<Connection, Error> {
         None => url.path().to_string(),
     };
 
-    let tcp = tokio::net::TcpStream::connect((host.as_str(), port))
-        .await
-        .with_context(|| format!("connect {authority}"))?;
+    let tcp = if guarded {
+        crate::egress_guard::connect_tcp(&host, port).await
+    } else {
+        tokio::net::TcpStream::connect((host.as_str(), port)).await
+    }
+    .with_context(|| format!("connect {authority}"))?;
     let stream: Box<dyn Stream> = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.clone())
             .map_err(|_| anyhow!("invalid TLS server name: {host}"))?;

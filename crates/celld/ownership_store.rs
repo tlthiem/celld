@@ -221,6 +221,13 @@ impl From<NodeLeaseWireRaw> for NodeLeaseWire {
         };
         // Every decoded lease tells the dialer what it says about the node's
         // TLS route, so no reader can use an address without it.
+        // Fork: and the egress guard what it says about the node's listeners.
+        crate::egress_guard::observe_node(
+            &raw.node,
+            raw.expires_ms,
+            &raw.addr,
+            raw.peer_addr.as_deref(),
+        );
         crate::mesh::observe_lease(
             &raw.node,
             raw.expires_ms,

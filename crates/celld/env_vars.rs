@@ -388,6 +388,7 @@ pub fn validate() -> anyhow::Result<()> {
             bail!("CELLD_PRESSURE_OWNERSHIP must be release or sticky, not {value:?}");
         }
     }
+    crate::operator_auth::validate()?;
     if let Some(node) = value("CELLD_NODE")? {
         crate::machine::validate_node_name(&node).map_err(|error| anyhow!("CELLD_NODE {error}"))?;
     }

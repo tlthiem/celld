@@ -77,7 +77,19 @@ fn public(request: &Request<Incoming>) -> HttpReply {
 async fn internal(request: Request<Incoming>, shutdown: mpsc::UnboundedSender<()>) -> HttpReply {
     let path = request.uri().path().to_string();
     let post = request.method() == Method::POST;
+    // Fork: the operator token guards this listener as it guards the
+    // internal one. No fleet secret is loaded yet, so only the token works.
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map_or_else(|| path.clone(), ToString::to_string);
+    let refused =
+        celld::operator_auth::refusal(None, request.method(), &path_and_query, request.headers());
     let mut reply = match path.as_str() {
+        _ if refused.is_some() => {
+            let (status, body) = refused.expect("checked");
+            waiting(status, body)
+        }
         "/shutdown" if post => {
             let _ = shutdown.send(());
             waiting(StatusCode::OK, "{\"ok\":true}")

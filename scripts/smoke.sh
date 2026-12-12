@@ -3,8 +3,9 @@
 # responses. The public source has no unit tests (see docs/fork.md), so this
 # is the check that the built binary serves Workers, Durable Objects, KV, D1,
 # R2 and WebSockets, that a cell keeps its state across a restart, that
-# `celld dev` rebuilds after an edit, and that a node without a deployment
-# answers on both listeners.
+# `celld dev` rebuilds after an edit, that a node without a deployment
+# answers on both listeners, and that the operator token and the egress guard
+# keep the internal listener closed.
 #
 #   scripts/smoke.sh [path/to/celld] [path/to/previous/celld]
 #
@@ -238,6 +239,55 @@ stop
 unset CELLD_MAX_STATELESS_ISOLATES CELLD_HANDLER_IDLE_MS
 echo "ok shared"
 
+# The operator token and the egress guard (fork). With CELLD_OPERATOR_TOKEN
+# set, the internal listener refuses a request without the token (401). A
+# Worker that fetches or connects to a URL its client chose cannot reach the
+# internal listener, by IP literal, by name or through a redirect, with the
+# token set or not; other local ports stay reachable.
+operator_token=smoke-operator-token-0123456789abcdef
+for with_token in 1 0; do
+  if [ "$with_token" = 1 ]; then export CELLD_OPERATOR_TOKEN=$operator_token; fi
+  rm -f "$work/egress.log"
+  start egress
+  internal=$(grep -o 'celld internal listening on [0-9.:]*' "$work/egress.log" | tail -1 | awk '{print $5}')
+  [ -n "$internal" ] || fail "no internal listener address in the log"
+  iport=${internal##*:}
+  state_code=$(curl -s -o /dev/null -w '%{http_code}' "http://$internal/state")
+  if [ "$with_token" = 1 ]; then
+    expect "/state without the token" "401" "$state_code"
+    expect "/shutdown without the token" "401" \
+      "$(curl -s -o /dev/null -w '%{http_code}' -X POST "http://$internal/shutdown")"
+    expect "/shutdown with a wrong token" "401" \
+      "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H "authorization: Bearer ${operator_token}x" "http://$internal/shutdown")"
+    expect "/state with the token" "200" \
+      "$(curl -s -o /dev/null -w '%{http_code}' -H "authorization: Bearer $operator_token" "http://$internal/state")"
+  else
+    expect "/state without a token set" "200" "$state_code"
+  fi
+  for target in "http://127.0.0.1:$iport/state" "http://localhost:$iport/state" \
+    "http://127.0.0.1:$port/?mode=bounce%26target=http://127.0.0.1:$iport/shutdown"; do
+    got=$(curl -s "$base/?method=POST&target=$target")
+    case $got in
+    "refused "*"internal or peer listener"*) ;;
+    *) fail "a Worker fetch to $target was not refused: $got" ;;
+    esac
+  done
+  got=$(curl -s "$base/?mode=socket&target=http://127.0.0.1:$iport")
+  case $got in
+  "refused "*"internal or peer listener"*) ;;
+  *) fail "a Worker socket to the internal listener was not refused: $got" ;;
+  esac
+  expect "a Worker fetch to another local port" "status 200" \
+    "$(curl -s "$base/?target=http://127.0.0.1:$port/?mode=hello")"
+  refused=$(curl -s -H "authorization: Bearer $operator_token" "http://$internal/state" |
+    node -e 'let s="";process.stdin.on("data",(d)=>s+=d).on("end",()=>{const j=JSON.parse(s);console.log(j.egress_guard.refused>=4&&j.operator.token_required==='"$([ "$with_token" = 1 ] && echo true || echo false)"'?"yes":s.slice(0,300))})')
+  expect "/state counts the refusals" "yes" "$refused"
+  kill -0 "$pid" 2>/dev/null || fail "the node stopped during the egress checks"
+  stop
+  unset CELLD_OPERATOR_TOKEN
+done
+echo "ok operator token and egress guard"
+
 # State from the previous release must survive an upgrade and a rollback.
 # Each step is a new process, so each one restores the cells from the local
 # object store that the other version wrote.
@@ -307,6 +357,26 @@ code=0
 wait "$pid" || code=$?
 pid=""
 expect "exit code after shutdown" "0" "$code"
+# With the operator token, the waiting node's internal listener wants it.
+CELLD_OPERATOR_TOKEN=$operator_token CELLD_INTERNAL_DEV_STORE="$work/standby/store" \
+  CELLD_WATCH="$work/standby/watch" CELLD_NODE=smoke-standby "$celld" --no-control-plane \
+  --bucket celld-dev --listen "127.0.0.1:$port" --internal-listen "127.0.0.1:$internal_port" \
+  >>"$work/standby.log" 2>&1 &
+pid=$!
+got=""
+for _ in $(seq 1 120); do
+  got=$(curl -s -m 2 -o /dev/null -w '%{http_code}' -X POST "http://127.0.0.1:$internal_port/shutdown" || true)
+  [ -n "$got" ] && [ "$got" != "000" ] && break
+  kill -0 "$pid" 2>/dev/null || fail "the node exited before it answered"
+  sleep 0.25
+done
+expect "shutdown without the token" "401" "$got"
+expect "shutdown with the token" '{"ok":true} 200' \
+  "$(curl -s -m 5 -X POST -H "authorization: Bearer $operator_token" -w ' %{http_code}' "http://127.0.0.1:$internal_port/shutdown")"
+code=0
+wait "$pid" || code=$?
+pid=""
+expect "exit code after shutdown with the token" "0" "$code"
 echo "ok standby"
 
 # Web Crypto, compression, HTMLRewriter, URLPattern, and the outbound HTTP

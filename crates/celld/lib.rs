@@ -54,6 +54,7 @@ pub mod deploy;
 pub mod dev;
 pub mod docker;
 pub mod drain_token;
+pub mod egress_guard;
 pub mod engine_api;
 pub mod env_vars;
 #[cfg(celld_internal_tests)]
@@ -80,6 +81,7 @@ pub mod machine;
 pub mod memory;
 pub mod mesh;
 pub mod node_log;
+pub mod operator_auth;
 pub(crate) mod operator_cell;
 #[doc(hidden)]
 pub mod otlp;

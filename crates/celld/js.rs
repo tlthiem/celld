@@ -718,16 +718,36 @@ impl CellJob {
 thread_local! {
     // One outbound HTTP client per JS thread — building it per fetch rebuilds
     // the TLS stack every call (async-op-hazards.md).
-    static HTTP: reqwest::Client = reqwest::Client::new();
+    // Fork: every client resolves through the egress guard, and a followed
+    // redirect is checked at each hop, so no Worker fetch reaches the
+    // fleet's internal or peer listeners.
+    static HTTP: reqwest::Client = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(crate::egress_guard::GuardedResolver))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("too many redirects");
+            }
+            guarded_redirect(attempt)
+        })).build().unwrap();
     static HTTP_MANUAL: reqwest::Client = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(crate::egress_guard::GuardedResolver))
         .redirect(reqwest::redirect::Policy::none()).build().unwrap();
     // A separate policy stops an `error` request before reqwest can replay it
     // at the destination. Inspecting the final response would be too late:
     // the method, body, and credentials could already have left the process.
     static HTTP_ERROR: reqwest::Client = reqwest::Client::builder()
+        .dns_resolver(std::sync::Arc::new(crate::egress_guard::GuardedResolver))
         .redirect(reqwest::redirect::Policy::custom(|attempt| {
             attempt.error("fetch redirect mode is error")
         })).build().unwrap();
+}
+
+/// Fork: follow a redirect unless its target is a guarded listener.
+fn guarded_redirect(attempt: reqwest::redirect::Attempt<'_>) -> reqwest::redirect::Action {
+    match crate::egress_guard::refused_redirect(attempt.url()) {
+        Some(message) => attempt.error(crate::egress_guard::Refused(message)),
+        None => attempt.follow(),
+    }
 }
 
 #[derive(Debug)]
@@ -746,6 +766,10 @@ fn fetch_request_error(error: &reqwest::Error) -> String {
     loop {
         if let Some(limit) = source.downcast_ref::<RedirectSubrequestLimit>() {
             return limit.0.clone();
+        }
+        // Fork: a destination the egress guard refused names itself.
+        if let Some(refused) = source.downcast_ref::<crate::egress_guard::Refused>() {
+            return format!("fetch: {refused}");
         }
         let Some(next) = source.source() else {
             return format!("fetch: {error}");
@@ -9346,6 +9370,13 @@ fn op_fetch(
         await_egress_gate(gate).await.inspect_err(|error| {
             finish(false, None, Some(error.clone()));
         })?;
+        // Fork: an IP literal or a fleet name of a guarded listener is
+        // refused here; a name is checked again when the client resolves it.
+        if let Some(message) = crate::egress_guard::refused_url(&url).await {
+            let error = format!("fetch: {message}");
+            finish(false, None, Some(error.clone()));
+            return Err(error);
+        }
         let m = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
         // a timeout bounds a black-hole host: the future settles (Err) instead
         // of parking run_loop forever — the hang the Drop guard can't catch.
@@ -11261,6 +11292,7 @@ impl IoContext {
             .get_or_init(|| {
                 let context = Arc::downgrade(self);
                 reqwest::Client::builder()
+                    .dns_resolver(std::sync::Arc::new(crate::egress_guard::GuardedResolver))
                     .redirect(reqwest::redirect::Policy::custom(move |attempt| {
                         if attempt.previous().len() >= 10 {
                             return attempt.error("too many redirects");
@@ -11270,7 +11302,7 @@ impl IoContext {
                                 return attempt.error(RedirectSubrequestLimit(error));
                             }
                         }
-                        attempt.follow()
+                        guarded_redirect(attempt)
                     }))
                     .build()
                     .expect("build the redirect-counting HTTP client")

@@ -1959,6 +1959,10 @@ impl AppHandle {
         state["mesh"] = crate::mesh::state_json();
         // Fork: waits that took more than a second, by kind.
         state["waits"] = crate::waits::state_json();
+        // Fork: the operator token of the internal listener.
+        state["operator"] = crate::operator_auth::state_json();
+        // Fork: Worker connections refused before they reached a listener.
+        state["egress_guard"] = crate::egress_guard::state_json();
         // Which deployment this node serves, and which ones it is still
         // draining. Nothing else in the process records the version, so
         // this is how an operator learns whether a deploy took.

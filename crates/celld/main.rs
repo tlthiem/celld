@@ -3468,6 +3468,22 @@ async fn handle_internal(
     shutdown: mpsc::UnboundedSender<ShutdownMode>,
 ) -> Result<HttpReply, Infallible> {
     let path = request.uri().path().to_string();
+    // Fork: with CELLD_OPERATOR_TOKEN set, every route here but the peer
+    // protocol needs the token or the fleet signature.
+    {
+        let path_and_query = request
+            .uri()
+            .path_and_query()
+            .map_or_else(|| path.clone(), ToString::to_string);
+        if let Some((status, body)) = celld::operator_auth::refusal(
+            Some(&app.peer_auth),
+            request.method(),
+            &path_and_query,
+            request.headers(),
+        ) {
+            return Ok(response(status, body));
+        }
+    }
     let draining = app.is_draining();
     let do_scope = path.strip_prefix("/do/");
     let cell_scope = path.strip_prefix("/cell/");
@@ -4392,6 +4408,8 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
     let listen = ingress.listen.to_string();
     let listener = ingress.listener;
     let internal_listener = internal.listener;
+    // Fork: no Worker connects to this listener (see egress_guard).
+    celld::egress_guard::protect_listener(internal_listener.local_addr()?);
     // Fork: the region label, the durability spread, and the TLS peer
     // listener. The listener is bound here with the other two, before any
     // storage or V8 work, and TLS dialing is switched on before the first
@@ -4406,6 +4424,7 @@ async fn async_main(telemetry_config: Option<celld::telemetry::Config>) -> anyho
             let bound =
                 celld::startup::bind_peer_listener(peer_listen, settings.peer_advertise.as_deref())
                     .await?;
+            celld::egress_guard::protect_listener(bound.listen);
             celld::mesh::enable_tls_dialing();
             Some(bound)
         }

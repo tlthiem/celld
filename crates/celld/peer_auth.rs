@@ -229,7 +229,11 @@ impl PeerAuth {
         if target != expected_target {
             return Err(VerifyError::WrongTarget);
         }
+        self.remember_nonce(nonce, now)
+    }
 
+    /// Enter a nonce into the replay cache; a nonce seen before is a replay.
+    fn remember_nonce(&self, nonce: [u8; 16], now: u64) -> Result<(), VerifyError> {
         let mut replay = self.replay.lock().unwrap();
         replay.checks = replay.checks.saturating_add(1);
         if replay.checks.is_multiple_of(1024) || replay.entries.len() >= MAX_REPLAY_ENTRIES {
@@ -300,6 +304,39 @@ impl PeerAuth {
         })
         .verify_slice(&signature)
         .map_err(|_| VerifyError::Unauthorized)
+    }
+
+    /// Fork: [`Self::authenticate_head`] for a request that must target
+    /// this node. The route verifies the body and spends the nonce itself.
+    pub fn authenticate_head_for_self(
+        &self,
+        method: &axum::http::Method,
+        path_and_query: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<(), VerifyError> {
+        self.authenticate_head(method, path_and_query, headers)?;
+        if header(headers, HEADER_TARGET) != Some(self.source.as_str()) {
+            return Err(VerifyError::WrongTarget);
+        }
+        Ok(())
+    }
+
+    /// Fork: [`Self::authenticate_head_for_self`] that also spends the
+    /// nonce, for the operator routes of the internal listener that do not
+    /// verify the request themselves. The body is not read: the signature
+    /// proves the fleet secret, and these routes take no body worth binding.
+    pub fn authenticate_head_once(
+        &self,
+        method: &axum::http::Method,
+        path_and_query: &str,
+        headers: &axum::http::HeaderMap,
+    ) -> Result<(), VerifyError> {
+        self.authenticate_head_for_self(method, path_and_query, headers)?;
+        let nonce = header(headers, HEADER_NONCE)
+            .and_then(|value| decode_hex::<16>(value).ok())
+            .ok_or(VerifyError::Unauthorized)?;
+        let now = now_ms().map_err(|_| VerifyError::Unauthorized)?;
+        self.remember_nonce(nonce, now)
     }
 
     fn signature(&self, request: &CanonicalRequest<'_>) -> String {

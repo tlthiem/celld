@@ -163,7 +163,8 @@ pub(super) fn op_tcp_connect(
     let gate = egress_gate_request(&event_context(scope), celld_logic::Channel::Tcp);
     let async_id = asyncrt::enqueue(async move {
         await_egress_gate(gate).await?;
-        let stream = tokio::net::TcpStream::connect((request.hostname.as_str(), request.port))
+        // Fork: never one of the fleet's internal or peer listeners.
+        let stream = crate::egress_guard::connect_tcp(&request.hostname, request.port)
             .await
             .map_err(|error| {
                 format!(
